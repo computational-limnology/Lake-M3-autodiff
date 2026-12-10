@@ -114,7 +114,8 @@ def build_setup(lake_dir, record_end=None, temp_obs="profiles", load_obs=True):
                                    latitude=float(lc["Latitude"]), altitude=float(lc["Elevation"]),
                                    hypso_weight=hw, mean_depth=float(np.sum(volume) / np.max(area)),
                                    hydro_res_time_hr=float(mp["hydro_res_time"]) * 8760)
-        params = default_params(mp, ias, diffusion_method=str(rc.get("diffusion_method", "hendersonSellers")))
+        params = default_params(mp, ias, diffusion_method=str(rc.get("diffusion_method", "hendersonSellers")),
+                                sbl_from_mld=float(rc.get("sbl_from_mld", 1)))
         tb = lambda x: x.strip().lower() in ("true", "1", "yes") if isinstance(x, str) else bool(x)
         s0 = make_initial_state_full(
             jnp.asarray(deepcopy(u0)), jnp.asarray(wq[0]), jnp.asarray(wq[1] * 0.75), jnp.asarray(wq[1] * 0.25),

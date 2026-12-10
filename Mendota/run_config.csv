@@ -7,6 +7,7 @@ dx,0.5
 pgdl_mode,on
 training_data_path,./output/Mendota
 diffusion_method,richardson_seiche
+sbl_from_mld,1
 scheme,implicit
 u_ini_file,observedTemp.txt
 wq_ini_file,ME_obs_depths3_wpoc.csv

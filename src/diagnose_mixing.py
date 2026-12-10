@@ -74,7 +74,7 @@ import jax.numpy as jnp  # noqa: E402
 from jax import lax  # noqa: E402
 
 import windows as W  # noqa: E402
-from jax_lakeModel_functions import full_step_mcl, calc_dens, surface_layer_weight  # noqa: E402
+from jax_lakeModel_functions import full_step_mcl, calc_dens, closure_surface_weight  # noqa: E402
 
 PERTURB = (("entrainment", 0, 1.2), ("surface diffusion", 1, 1.5), ("interior diffusion", 2, 1.5),
            ("light extinction", 3, 1.3))
@@ -179,7 +179,8 @@ def make_sim(S):
         p["light_water"] = params["light_water"] * fac[3]
 
         def kz_override(kz_process, u, ice, dens_u, forcing_t, ri):
-            w = surface_layer_weight(dens_u, params["sbl_drho"], params["sbl_width"])
+            w = closure_surface_weight(dens_u, geom["depth"], geom["dx"], params["sbl_drho"], params["sbl_width"],
+                                       params["sbl_from_mld"], params["sbl_width_cells"])
             return kz_process * jnp.exp(lsb * w + lin * (1.0 - w))
 
         def mix_override(state, forcing_t, u, ice):

@@ -661,12 +661,46 @@ def surface_layer_weight(rho, sbl_drho, sbl_width):
     return jax.nn.sigmoid((rho[0] + sbl_drho - rho) / sbl_width)
 
 
+def stable_layer_top_depth(rho, depth, dx):
+    """Depth [m] of the first stable density step below the surface: the
+    lower face of the first cell i with rho[i+1] > rho[i] (bottom of the
+    column if there is none). Applied to the post-entrainment density (as in
+    `full_step`/`full_step_mcl`, where the eddy diffusivity is computed after
+    `mixing_step`), this is exactly `mixing_step`'s mixed-layer depth
+    (`mix_diag["mld"]`), since entrainment leaves cells 0..z_b with identical
+    density. Piecewise constant in the state (no gradient flows through it)."""
+    pos = (rho[1:] - rho[:-1]) > 0
+    return jnp.where(jnp.any(pos), depth[jnp.argmax(pos)] + dx / 2, depth[-1] + dx / 2)
+
+
+def closure_surface_weight(rho, depth, dx, sbl_drho, sbl_width, sbl_from_mld=0.0, sbl_width_cells=0.5):
+    """Surface-layer weight w used by the "richardson_seiche" closure:
+
+        w = f * sigmoid((h_mix - z) / (c * dx)) + (1 - f) * surface_layer_weight(rho)
+
+    f = `sbl_from_mld` (1 = depth-based weight from the entrainment mixed-layer
+    depth h_mix = `stable_layer_top_depth`, 0 = original density-threshold
+    weight; applied as a multiplier so it can live in `params` under jit, like
+    `zero_net_transport`), c = `sbl_width_cells` (transition width in grid
+    cells; 0.5 = half a cell). With f = 0 the result is bit-identical to
+    `surface_layer_weight`. The depth-based weight uses one mixed-layer
+    definition for entrainment and diffusion and does not depend on
+    sbl_drho/sbl_width (2026-12-09; see CLAUDE.md finding 23)."""
+    w_rho = surface_layer_weight(rho, sbl_drho, sbl_width)
+    h = stable_layer_top_depth(rho, depth, dx)
+    w_h = jax.nn.sigmoid((h - depth) / (sbl_width_cells * dx))
+    return sbl_from_mld * w_h + (1.0 - sbl_from_mld) * w_rho
+
+
 def eddy_diffusivity_richardson_seiche(rho, depth, g, rho_0, uvel, vvel, k_min, k_max, alpha, n,
                                        seiche_loss, area, dx, cd_bottom, mixing_efficiency,
-                                       sbl_drho, sbl_width, return_ri=False):
+                                       sbl_drho, sbl_width, return_ri=False,
+                                       sbl_from_mld=0.0, sbl_width_cells=0.5):
     """kz = w * K_surface + (1 - w) * K_interior, floored at k_min, where
 
-    - w is `surface_layer_weight` (surface mixed layer ~ 1, below ~ 0),
+    - w is `closure_surface_weight` (surface mixed layer ~ 1, below ~ 0):
+      the density-threshold `surface_layer_weight` (sbl_from_mld = 0) or a
+      depth sigmoid around the entrainment mixed-layer depth (sbl_from_mld = 1),
     - K_surface is the resolved-shear Ri closure `eddy_diffusivity()`
       (k_min + k_max*(1+alpha*Ri)**-n), and
     - K_interior is the seiche/Osborn diffusivity
@@ -678,7 +712,7 @@ def eddy_diffusivity_richardson_seiche(rho, depth, g, rho_0, uvel, vvel, k_min, 
     N2 = jnp.abs(rho[1:] - rho[:-1]) / (depth[1:] - depth[:-1]) * g / rho_0
     N2 = jnp.concatenate([N2, N2[-1:]])
     K_int = seiche_interior_diffusivity(seiche_loss, N2, area, dx, cd_bottom, mixing_efficiency, k_max)
-    w = surface_layer_weight(rho, sbl_drho, sbl_width)
+    w = closure_surface_weight(rho, depth, dx, sbl_drho, sbl_width, sbl_from_mld, sbl_width_cells)
     kz = jnp.maximum(w * K_surf + (1.0 - w) * K_int, k_min)
     if return_ri:
         return kz, Ri
@@ -698,7 +732,8 @@ def _seiche_inputs(state, Uw_eff, area, volume, dx, dt, ice, params):
     seiche = dict(
         loss=loss, area=area, dx=dx, cd_bottom=params["Cd_bottom"],
         mixing_efficiency=params["mixing_efficiency"], sbl_drho=params["sbl_drho"],
-        sbl_width=params["sbl_width"],
+        sbl_width=params["sbl_width"], sbl_from_mld=params["sbl_from_mld"],
+        sbl_width_cells=params["sbl_width_cells"],
     )
     return E_new, seiche
 
@@ -720,7 +755,7 @@ def compute_eddy_diffusivity(
                               above in the surface layer, seiche/Osborn
                               mixing below; needs `seiche`, a dict with
                               loss, area, dx, cd_bottom, mixing_efficiency,
-                              sbl_drho, sbl_width
+                              sbl_drho, sbl_width, sbl_from_mld, sbl_width_cells
     """
     if diffusion_method == "hendersonSellers":
         return eddy_diffusivity_hendersonSellers(
@@ -733,6 +768,7 @@ def compute_eddy_diffusivity(
             rho, depth, g, rho_0, uvel, vvel, k_min, k_max, alpha, n,
             seiche["loss"], seiche["area"], seiche["dx"], seiche["cd_bottom"],
             seiche["mixing_efficiency"], seiche["sbl_drho"], seiche["sbl_width"], return_ri=return_ri,
+            sbl_from_mld=seiche["sbl_from_mld"], sbl_width_cells=seiche["sbl_width_cells"],
         )
     else:
         raise ValueError(
@@ -2359,7 +2395,7 @@ def run_full_model(u0, o2_0, docr_0, docl_0, pocr_0, pocl_0, forcing_series, geo
 
 
 def default_params(model_params: dict, ice_and_snow: dict = None,
-                    diffusion_method: str = "hendersonSellers") -> dict:
+                    diffusion_method: str = "hendersonSellers", sbl_from_mld: float = 1.0) -> dict:
     """Build the `params` dict `temperature_step`/`run_temperature_model`
     expect, from a Lake-M3 `model_params` row (as returned by
     `get_model_params()` in the numpy code) plus the ice/snow config row
@@ -2371,7 +2407,13 @@ def default_params(model_params: dict, ice_and_snow: dict = None,
     `diffusion_method` column by every caller of this function (the same
     column the numpy reference's `run_wq_model` already reads), not from
     `model_params`/`ice_and_snow` -- passed in by the caller explicitly
-    rather than looked up from either of those two dicts."""
+    rather than looked up from either of those two dicts.
+
+    `sbl_from_mld`: surface-layer weight of the "richardson_seiche" closure
+    from the entrainment mixed-layer depth (1, default) or from the sbl_drho
+    density threshold (0); see `closure_surface_weight()`. Read from
+    `run_config.csv`'s `sbl_from_mld` row by every caller (default 1 when
+    the row is missing), like `diffusion_method`."""
     import math
 
     if ice_and_snow is None:
@@ -2438,6 +2480,12 @@ def default_params(model_params: dict, ice_and_snow: dict = None,
         mixing_efficiency=float(model_params.get("mixing_efficiency", 0.2)),
         sbl_drho=float(model_params.get("sbl_drho", 0.05)),
         sbl_width=float(model_params.get("sbl_width", 0.01)),
+        # Surface-layer weight from the entrainment mixed-layer depth instead
+        # of the density threshold (1 = on, 0 = off; from run_config.csv, see
+        # closure_surface_weight) and its transition width in grid cells
+        # (model_params.csv; 0.5 = half a cell).
+        sbl_from_mld=float(sbl_from_mld),
+        sbl_width_cells=float(model_params.get("sbl_width_cells", 0.5)),
         diffusion_method=str(diffusion_method),
         W_str=(None if w_str_is_nan else float(w_str_raw)),
         denThresh=float(model_params["denThresh"]),
