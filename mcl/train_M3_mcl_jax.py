@@ -1154,6 +1154,7 @@ def main():
     phys_params = default_params(
         model_params, ice_and_snow,
         diffusion_method=str(run_config.get("diffusion_method", "hendersonSellers")),
+        sbl_from_mld=float(run_config.get("sbl_from_mld", 1)),
     )
 
     def _to_bool(x):

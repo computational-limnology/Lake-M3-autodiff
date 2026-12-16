@@ -327,7 +327,7 @@ def main():
     t0 = time.time()
     final_state, per_step = run_with_progress(
         full_step_fn, state0, forcing, geometry, params,
-        ["u", "o2", "docr", "docl", "pocr", "pocl", "uvel", "vvel", "E_seiche", "kd_light"], args.chunk_steps,
+        ["u", "o2", "docr", "docl", "pocr", "pocl", "sedc", "uvel", "vvel", "E_seiche", "kd_light"], args.chunk_steps,
         desc="Lake model",
     )
     t1 = time.time()
@@ -337,7 +337,7 @@ def main():
     np.savez(
         out_path,
         temp=per_step["u"], o2=per_step["o2"], docr=per_step["docr"],
-        docl=per_step["docl"], pocr=per_step["pocr"], pocl=per_step["pocl"],
+        docl=per_step["docl"], pocr=per_step["pocr"], pocl=per_step["pocl"], sedc=per_step["sedc"],
         uvel=per_step["uvel"], vvel=per_step["vvel"], E_seiche=per_step["E_seiche"],
         kd_light=per_step["kd_light"], start_time=np.array(str(desired_start)),
         times=step_times, depth=np.asarray(depth), volume=np.asarray(volume),

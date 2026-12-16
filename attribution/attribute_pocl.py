@@ -109,7 +109,8 @@ def setup(lake_dir, start, end):
                                    latitude=float(lc["Latitude"]), altitude=float(lc["Elevation"]),
                                    hypso_weight=hw, mean_depth=float(np.sum(volume) / np.max(area)),
                                    hydro_res_time_hr=float(mp["hydro_res_time"]) * 8760)
-        params = default_params(mp, ias, diffusion_method=str(rc.get("diffusion_method", "hendersonSellers")))
+        params = default_params(mp, ias, diffusion_method=str(rc.get("diffusion_method", "hendersonSellers")),
+                                sbl_from_mld=float(rc.get("sbl_from_mld", 1)))
         tb = lambda x: x.strip().lower() in ("true", "1", "yes") if isinstance(x, str) else bool(x)
         ice = dict(ice=tb(ias["ice"]), Hi=ias["Hi"], Hs=ias["Hs"], Hsi=ias["Hsi"], iceT=ias["iceT"],
                    rho_snow=ias["rho_snow"])

@@ -12,6 +12,8 @@ change of each step):
   sod   sediment oxygen demand
   mix   wind mixing (mixing_step)
   diff  turbulent diffusion
+  sedc  O2 demand of the sediment organic carbon pool (deposited POC)
+  conv  convective overturn (convection_step; O2 mixed since 2026-12-14)
   npp   gross O2 production of NPP (32 g O2 per mol C)
   resp  respiration = net reactions (o2_bio) - npp
 
@@ -53,7 +55,7 @@ from jax import lax  # noqa: E402
 import windows as W  # noqa: E402
 from jax_lakeModel_functions import full_step, do_sat_calc  # noqa: E402
 
-TERMS = ("atm", "sod", "mix", "diff", "npp", "resp")
+TERMS = ("atm", "sod", "mix", "diff", "sedc", "conv", "npp", "resp")
 LAYERS = ("epi", "meta", "hypo")
 
 
@@ -74,10 +76,10 @@ def run_budget(S, masks, days_per_call=365):
         def day(s, fd):
             def step(s, f):
                 ns, d = full_step(s, f, geom, params)
-                t = jnp.stack([d["o2_atm"], d["o2_sod"], d["o2_mix"], d["o2_diff"], d["o2_npp"],
-                               d["o2_bio"] - d["o2_npp"]])                     # (6, nx)
+                t = jnp.stack([d["o2_atm"], d["o2_sod"], d["o2_mix"], d["o2_diff"], d["o2_sedc"], d["o2_conv"], d["o2_npp"],
+                               d["o2_bio"] - d["o2_npp"]])                     # (8, nx)
                 sat = do_sat_calc(ns["u"][0], baro=f["Pa"], altitude=alt)
-                return ns, (t @ M.T, sat, ns["u"][0])                         # (6, 3)
+                return ns, (t @ M.T, sat, ns["u"][0])                         # (8, 3)
             s, (t, sat, ts) = lax.scan(step, s, fd)
             return s, (t.sum(0), sat.mean(), ts.mean(), M @ s["o2"], s["o2"])
         return lax.scan(day, s, f_days)

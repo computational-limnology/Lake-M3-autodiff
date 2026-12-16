@@ -41,6 +41,7 @@ import pandas as pd
 PER_DAY_IN_CSV = {
     "resp_docr", "resp_docl", "resp_pocr", "resp_pocl",
     "settling_rate_labile", "settling_rate_refractory",
+    "k_sedc", "k_burial",
 }
 SECONDS_PER_DAY = 86400.0
 

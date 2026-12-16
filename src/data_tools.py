@@ -42,7 +42,15 @@ Sections
    (1 = buoy/NTL row, 0 = sparse profile) in an already merged u_ini_file,
    by matching rows against the raw high-frequency record.
    load_temperature_dataframe(..., temp_obs="profiles") uses it to drop the
-   high-frequency rows (calibrate/train: --temp-obs profiles).
+   high-frequency rows (calibrate/train: --temp-obs profiles; "hf" keeps
+   only them).
+6. High-frequency flag for water quality (flag-hf-wq, 2026-12-15): adds the
+   same `high_frequency` column to the long-format wq_ini_file, detected
+   from the sampling pattern (no raw buoy file needed): a time stamp
+   sampled at >= --min-profile-depths (3) depths is a profile; other rows
+   are high-frequency when their (variable, depth, date) has more than
+   --min-per-day (4) distinct time stamps. load_water_quality_dataframe(...,
+   o2_obs="profiles"|"hf") uses it (calibrate: --o2-obs).
 
 All in-place writers save a `.bak` copy first unless --no-backup is given;
 --out writes elsewhere instead (run_config.csv is then not updated).
@@ -170,8 +178,29 @@ def resolve_data_path(data_dir, run_config, key, default_filename):
     return os.path.join(data_dir, name)
 
 
-HF_FLAG = "high_frequency"   # u_ini_file column: 1 = high-frequency buoy row, 0 = sparse profile
-TEMP_OBS_CHOICES = ("all", "profiles")
+HF_FLAG = "high_frequency"   # u_ini_file / wq_ini_file column: 1 = high-frequency buoy row, 0 = sparse profile
+TEMP_OBS_CHOICES = ("all", "profiles", "hf")
+O2_OBS_CHOICES = ("all", "profiles", "hf")
+OBS_SUBSET_LABEL = {"all": "all rows", "profiles": "sparse profiles only (high_frequency == 0)",
+                    "hf": "high-frequency rows only (high_frequency == 1)"}
+
+
+def select_obs_subset(df, choice, path, flag_command, rows=None):
+    """Keep all rows (`choice` "all"), only sparse-profile rows ("profiles",
+    high_frequency == 0) or only high-frequency rows ("hf"). `rows`
+    (boolean Series) restricts the selection to some rows (e.g. one
+    variable of a long-format file); the others are always kept."""
+    if choice == "all":
+        return df
+    if HF_FLAG not in df.columns:
+        raise ValueError(
+            f"{path} has no '{HF_FLAG}' column, so high-frequency rows can't be told apart -- "
+            f"run `python src/data_tools.py {flag_command} <lake folder>` first.")
+    flag = df[HF_FLAG].fillna(0).astype(int)
+    keep = flag == (1 if choice == "hf" else 0)
+    if rows is not None:
+        keep = keep | ~rows
+    return df[keep]
 
 
 def load_temperature_dataframe(data_dir, run_config=None, temp_obs="all"):
@@ -186,8 +215,8 @@ def load_temperature_dataframe(data_dir, run_config=None, temp_obs="all"):
     `temp_obs`: "all" (default) returns every row; "profiles" drops the rows
     flagged as high-frequency (`high_frequency == 1`, set by
     `data_tools.py flag-hf` / integrate-buoy / integrate-ntl), keeping only
-    the sparse manual profiles. The `high_frequency` column is passed
-    through when the file has it."""
+    the sparse manual profiles; "hf" keeps only the high-frequency rows.
+    The `high_frequency` column is passed through when the file has it."""
     if temp_obs not in TEMP_OBS_CHOICES:
         raise ValueError(f"temp_obs must be one of {TEMP_OBS_CHOICES}, got {temp_obs!r}")
     path = resolve_data_path(data_dir, run_config, "u_ini_file", "L0001-HD.csv")
@@ -203,26 +232,30 @@ def load_temperature_dataframe(data_dir, run_config=None, temp_obs="all"):
     cols = ["datetime", "Depth_meter", "Water_Temperature_celsius"]
     if HF_FLAG in df.columns:
         cols.append(HF_FLAG)
-    if temp_obs == "profiles":
-        if HF_FLAG not in df.columns:
-            raise ValueError(
-                f"{path} has no '{HF_FLAG}' column, so high-frequency rows can't be told apart -- "
-                f"run `python src/data_tools.py flag-hf <lake folder>` first.")
-        df = df[df[HF_FLAG].fillna(0).astype(int) == 0]
+    df = select_obs_subset(df, temp_obs, path, "flag-hf")
     return df[cols]
 
 
-def load_water_quality_dataframe(data_dir, run_config=None):
+def load_water_quality_dataframe(data_dir, run_config=None, o2_obs="all"):
     """Read `run_config`'s `wq_ini_file` (falling back to `L0001-WQ.csv`)
     as-is (`datetime, depth, observation, variable, ...`) -- the single
     source of dissolved-oxygen/DOC observations for every script in this
-    project. Returns `None` if the file doesn't exist."""
+    project. Returns `None` if the file doesn't exist.
+
+    `o2_obs`: which dissolved-oxygen rows (variable "do") to keep: "all"
+    (default), "profiles" (high_frequency == 0) or "hf" (high_frequency ==
+    1; flag set by `data_tools.py flag-hf-wq`). Other variables are always
+    returned in full."""
+    if o2_obs not in O2_OBS_CHOICES:
+        raise ValueError(f"o2_obs must be one of {O2_OBS_CHOICES}, got {o2_obs!r}")
     path = resolve_data_path(data_dir, run_config, "wq_ini_file", "L0001-WQ.csv")
     if not os.path.exists(path):
         return None
     df = pd.read_csv(path)
     df = df.copy()
     df["datetime"] = pd.to_datetime(df["datetime"])
+    if "variable" in df.columns:
+        df = select_obs_subset(df, o2_obs, path, "flag-hf-wq", rows=df["variable"] == "do")
     return df
 
 
@@ -619,6 +652,56 @@ def _cli_flag_hf(args):
     print(f"Flagged {n_hf} of {len(flagged)} rows as high-frequency ({', '.join(n for n, _ in sources)}); "
           f"{len(flagged) - n_hf} sparse-profile rows -> {out_path}")
 
+def flag_high_frequency_wq(df, min_per_day=4, min_profile_depths=3):
+    """1/0 high-frequency flag for a long-format water-quality table
+    (datetime, depth, variable, ...), from the sampling pattern alone:
+      - a (variable, datetime) sampled at >= `min_profile_depths` distinct
+        depths is a profile time stamp -> 0 (so a profile reading at a buoy
+        depth is not mistaken for buoy data);
+      - otherwise a row is high-frequency (1) when its (variable, depth,
+        calendar day) has more than `min_per_day` distinct time stamps;
+      - everything else (sparse single/few-depth samples) -> 0.
+    Synthetic depth = 0 m rows written by fix-surface share the time stamps
+    of the rows they copy and therefore get the same class."""
+    dt = pd.to_datetime(df["datetime"])
+    key_t = [df["variable"], dt]
+    n_depth_t = df.groupby(key_t)["depth"].transform("nunique")
+    day = dt.dt.normalize()
+    n_t_day = dt.groupby([df["variable"], df["depth"], day]).transform("nunique")
+    hf = (n_depth_t < min_profile_depths) & (n_t_day > min_per_day)
+    return hf.astype(int).to_numpy()
+
+
+def _cli_flag_hf_wq(args):
+    run_config = load_run_config(args.data_dir, args.lake)
+    path = resolve_data_path(args.data_dir, run_config, "wq_ini_file", "L0001-WQ.csv")
+    if not os.path.exists(path):
+        raise SystemExit(f"{path} (wq_ini_file) does not exist.")
+    df = pd.read_csv(path)
+    missing = {"datetime", "depth", "variable"}.difference(df.columns)
+    if missing:
+        raise SystemExit(f"{path} is missing columns {sorted(missing)} (expected long format)")
+    flags = flag_high_frequency_wq(df, args.min_per_day, args.min_profile_depths)
+    # write every original cell back as text (unchanged digits) plus the flag
+    raw = pd.read_csv(path, dtype=str, keep_default_na=False)
+    raw[HF_FLAG] = flags
+    out_path = args.out or path
+    if not args.out and not args.no_backup:
+        backup_path = path + ".pre_hfflag"
+        shutil.copy(path, backup_path)
+        print(f"Backed up original to {backup_path}")
+    raw.to_csv(out_path, index=False)
+    print(f"Flagged {int(flags.sum())} of {len(flags)} rows as high-frequency -> {out_path}")
+    dt = pd.to_datetime(df["datetime"])
+    for var, g in pd.DataFrame({"var": df["variable"], "hf": flags, "m": dt.dt.month}).groupby("var"):
+        n_hf = int(g.hf.sum())
+        line = f"  {var:8s} high-frequency {n_hf:8d} | profile/sparse {len(g) - n_hf:7d}"
+        if n_hf:
+            months = g[g.hf == 1].m.value_counts().sort_index()
+            line += " | hf months " + ",".join(str(m) for m in months.index)
+        print(line)
+
+
 # ===========================================================================
 # Command line
 # ===========================================================================
@@ -671,6 +754,17 @@ def main(argv=None):
     p.add_argument("--out", type=str, default=None, help="write here instead of overwriting u_ini_file")
     p.add_argument("--no-backup", action="store_true", help="skip the .pre_hfflag backup (ignored with --out)")
     p.set_defaults(func=_cli_flag_hf)
+
+    p = sub.add_parser("flag-hf-wq", help="add a high_frequency (1/0) column to wq_ini_file (buoy vs profile rows)")
+    p.add_argument("data_dir", nargs="?", default=".", help="lake folder with run_config.csv")
+    p.add_argument("--lake", type=int, default=1, help="lake/column number in run_config.csv (default 1)")
+    p.add_argument("--min-per-day", type=int, default=4,
+                   help="a (variable, depth, day) with more distinct time stamps than this is high-frequency (default 4)")
+    p.add_argument("--min-profile-depths", type=int, default=3,
+                   help="a time stamp sampled at >= this many depths is a profile, never high-frequency (default 3)")
+    p.add_argument("--out", type=str, default=None, help="write here instead of overwriting wq_ini_file")
+    p.add_argument("--no-backup", action="store_true", help="skip the .pre_hfflag backup (ignored with --out)")
+    p.set_defaults(func=_cli_flag_hf_wq)
 
     args = parser.parse_args(argv)
     args.func(args)

@@ -311,7 +311,8 @@ from jax_lakeModel_functions import (
 )
 from run_M3_jax import build_forcing_series, add_wq_forcing_series
 from data_tools import (
-    load_temperature_dataframe, load_water_quality_dataframe, TEMP_OBS_CHOICES,
+    load_temperature_dataframe, load_water_quality_dataframe, TEMP_OBS_CHOICES, O2_OBS_CHOICES,
+    OBS_SUBSET_LABEL,
     load_buoy_temperature,  # noqa: F401 -- re-exported for backward-compat imports of this name
 )
 
@@ -393,7 +394,7 @@ CANDIDATE_PARAMS = [
     "f_sod", "d_thick", "meltP", "oc_load_factor", "k_min", "k_max", "alpha", "n", "Cd_bottom",
     "seiche_alpha", "sbl_drho","W_str",
     "npp_pmax", "npp_alpha", "npp_k_tp", "kgas_factor", "beta_oc", "LIGHTUSEBYPHOTOS",
-    "theta_sod",
+    "theta_sod", "k_sedc", "k_burial",
 ]
 
 
@@ -423,7 +424,8 @@ def model_values(var, per_step, idx, volume):
     return sim / volume if var in CONC_VARS else sim
 
 
-def load_observations(data_dir, depth, volume, start_date, step_times, dt, run_config=None, temp_obs="all"):
+def load_observations(data_dir, depth, volume, start_date, step_times, dt, run_config=None, temp_obs="all",
+                      o2_obs="all"):
     """Load temperature/O2/DOC observations, restrict to the simulation
     window, and build per-variable dicts of (step_idx, values, mask)
     arrays on the model's depth grid. `values` are in observation units:
@@ -435,7 +437,10 @@ def load_observations(data_dir, depth, volume, start_date, step_times, dt, run_c
 
     `temp_obs`: "all" (default) uses every temperature row of u_ini_file;
     "profiles" drops the high-frequency buoy rows (high_frequency == 1, see
-    `data_tools.py flag-hf`) and keeps only the sparse manual profiles.
+    `data_tools.py flag-hf`) and keeps only the sparse manual profiles;
+    "hf" keeps only the high-frequency rows.
+    `o2_obs`: the same choice for dissolved oxygen in wq_ini_file (flag set
+    by `data_tools.py flag-hf-wq`).
 
     Temperature comes from `run_config`'s `u_ini_file` (falling back to
     `L0001-HD.csv` if `run_config` isn't given) and O2/DOC from
@@ -521,7 +526,7 @@ def load_observations(data_dir, depth, volume, start_date, step_times, dt, run_c
     hd = load_temperature_dataframe(data_dir, run_config, temp_obs=temp_obs)
     temp_obs = build(hd, "Depth_meter", "Water_Temperature_celsius", mass_convert=False) if hd is not None else None
 
-    wq = load_water_quality_dataframe(data_dir, run_config)
+    wq = load_water_quality_dataframe(data_dir, run_config, o2_obs=o2_obs)
     if wq is not None:
         o2_obs = build(wq[wq["variable"] == "do"], "depth", "observation", mass_convert=False)
         doc_obs = build(wq[wq["variable"] == "doc"], "depth", "observation", mass_convert=False)
@@ -605,7 +610,7 @@ def extract_pairs(per_step, obs, volume):
     return pairs
 
 
-def compute_metrics(sim_fn, params, obs, volume):
+def compute_metrics(sim_fn, params, obs, volume, extra_obs=None):
     """Run the model once at `params` via the already-`jax.jit`-compiled
     `sim_fn` (built once in `main()` from `simulate_truncated` and reused
     for both the initial and calibrated parameters -- same compiled
@@ -613,10 +618,16 @@ def compute_metrics(sim_fn, params, obs, volume):
     their shapes/dtypes/keys, so the second call is a cache hit rather
     than a second compile) and compute RMSE/NSE/KGE/R2 for every variable
     that has observations, over exactly the (step, depth) pairs the loss
-    function scores.
+    function scores. `extra_obs` ({label: (variable, obs_dict)}) adds rows
+    for observation subsets the loss did not use (e.g. the O2 profiles
+    after an --o2-obs hf calibration), from the same simulation.
     """
     per_step = sim_fn(params)
     pairs = extract_pairs(per_step, obs, volume)
+    for label, (var, o) in (extra_obs or {}).items():
+        extra = extract_pairs(per_step, {var: o}, volume)
+        if var in extra:
+            pairs[label] = extra[var]
     metrics = {}
     for name, (sim, obsv) in pairs.items():
         metrics[name] = dict(
@@ -1072,9 +1083,14 @@ def main():
                           "gradient (cosine similarity, signs); costs one continuous gradient")
     parser.add_argument("--temp-obs", choices=TEMP_OBS_CHOICES, default="all",
                          help="temperature observations from u_ini_file to calibrate against: 'all' "
-                              "(default; sparse profiles + high-frequency buoy rows) or 'profiles' "
-                              "(only rows with high_frequency == 0; needs the flag column, see "
-                              "`python src/data_tools.py flag-hf <lake>`)")
+                              "(default; sparse profiles + high-frequency buoy rows), 'profiles' "
+                              "(only rows with high_frequency == 0) or 'hf' (only high_frequency == 1); "
+                              "the last two need the flag column, see `python src/data_tools.py flag-hf <lake>`")
+    parser.add_argument("--o2-obs", choices=O2_OBS_CHOICES, default="all",
+                         help="dissolved-oxygen observations from wq_ini_file: 'all' (default), 'profiles' "
+                              "(high_frequency == 0) or 'hf' (high_frequency == 1); needs the flag column, see "
+                              "`python src/data_tools.py flag-hf-wq <lake>`. With 'profiles'/'hf' the final "
+                              "metrics also report O2 on the excluded subset (not targeted)")
     parser.add_argument("--variables", type=str, default=None,
                          help="comma-separated subset of temp,o2,doc,poc,kd to calibrate against "
                               "(default: all of temp/o2/doc/poc/kd that have observations in the "
@@ -1192,9 +1208,17 @@ def main():
           f"({n_steps * dt / 86400:.0f}-day) simulation window "
           f"({n_chunks} chunk(s) of up to {args.chunk_steps} steps for gradient truncation)...")
     obs = load_observations("./", depth, volume, desired_start, step_times, dt, run_config=run_config,
-                            temp_obs=args.temp_obs)
-    print(f"Temperature observations: {args.temp_obs}"
-          + (" (sparse profiles only, high-frequency rows excluded)" if args.temp_obs == "profiles" else ""))
+                            temp_obs=args.temp_obs, o2_obs=args.o2_obs)
+    print(f"Temperature observations: {args.temp_obs} ({OBS_SUBSET_LABEL[args.temp_obs]})")
+    print(f"Oxygen observations: {args.o2_obs} ({OBS_SUBSET_LABEL[args.o2_obs]})")
+    o2_excluded = None
+    if args.o2_obs != "all":
+        other = "hf" if args.o2_obs == "profiles" else "profiles"
+        o2_excluded = (f"o2[{other}]", ("o2", load_observations(
+            "./", depth, volume, desired_start, step_times, dt, run_config=run_config,
+            temp_obs=args.temp_obs, o2_obs=other)["o2"]))
+        n_ex = 0 if o2_excluded[1][1] is None else int(o2_excluded[1][1]["step_idx"].shape[0])
+        print(f"  (O2 {other} rows excluded from the loss: {n_ex} date(s); reported separately at the end)")
     for name in OBS_VARIABLES:
         n = int(obs[name]["step_idx"].shape[0]) if obs[name] is not None else 0
         print(f"  {name}: {n} profile date(s) in window")
@@ -1566,8 +1590,9 @@ def main():
     sim_fn = jax.jit(_sim_fn)
     base_params_sim = {k: v for k, v in base_params.items() if k != "diffusion_method"}
     params_final_sim = {k: v for k, v in params_final.items() if k != "diffusion_method"}
-    metrics_initial = compute_metrics(sim_fn, base_params_sim, obs, geometry["volume"])
-    metrics_final = compute_metrics(sim_fn, params_final_sim, obs, geometry["volume"])
+    extra_obs = dict([o2_excluded]) if o2_excluded is not None and o2_excluded[1][1] is not None else None
+    metrics_initial = compute_metrics(sim_fn, base_params_sim, obs, geometry["volume"], extra_obs)
+    metrics_final = compute_metrics(sim_fn, params_final_sim, obs, geometry["volume"], extra_obs)
     print_metrics_table(
         "Evaluation metrics (computed at the same (step, depth) pairs the loss scores; "
         "NSE/KGE/R2: 1.0 = perfect fit):",

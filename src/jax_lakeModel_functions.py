@@ -53,10 +53,9 @@ Known, documented simplifications relative to the numpy reference:
    `solve_mprk`).
 4. `prodcons_module_woDOCL`'s reaction step loops `for dep in range(0,
    nx-1)` in the reference -- the bottom layer (`nx-1`) is never reached
-   by the reaction step. This is very likely an off-by-one bug, but it's
-   reproduced faithfully here (`prodcons_step` masks the last layer to a
-   no-op) rather than silently "fixed", since the goal is a numerically
-   matching port.
+   by the reaction step. This is very likely an off-by-one bug. It was
+   reproduced here until 2026-12-14; `prodcons_step` now reacts in every
+   layer including the bottom one (CLAUDE.md finding 28).
 5. `eddy_diffusivity_hendersonSellers` is called with a hardcoded
    latitude (43.100948) rather than the lake's configured latitude, in
    every `diffusion_method` branch of `run_wq_model` (line 4572) --
@@ -807,7 +806,11 @@ def heating_module(
     dens0 = calc_dens(u[0])
     u_new = u.at[0].add((Q * area[0]) / (4184 * dens0 * volume[0]) * dt)
 
-    Qsw = kd_light * (1 - albedo) * Jsw_eff * jnp.exp(-kd_light * depth)
+    # shortwave entering the water: (1 - albedo) in open water; under ice the
+    # fraction transmitted through ice and snow (IceSnowAttCoeff), as used
+    # for NPP (2026-12-16, CLAUDE.md finding 35; was (1 - 0.3) under ice)
+    sw_in = jnp.where(ice, IceSnowAttCoeff, 1 - albedo) * Jsw_eff
+    Qsw = kd_light * sw_in * jnp.exp(-kd_light * depth)
     u_new = u_new + (Qsw / (calc_dens(u) * 4184)) * dt
 
     dens_bot = calc_dens(u[-1])
@@ -821,7 +824,7 @@ def heating_module(
     # Not used elsewhere in the physics -- purely a diagnostic passed up
     # through `full_step`'s returned dict for external analysis/plotting
     # (see train_M3_mcl_jax.py's/run_M3_mcl_jax.py's --target ri diagnostics).
-    Q_net = Q + (1 - albedo) * Jsw_eff
+    Q_net = Q + sw_in
 
     return u_new, IceSnowAttCoeff, Q_net
 
@@ -848,7 +851,7 @@ def ice_module(
     # ---- candidate A: ice starts forming this step -----------------------
     supercooled = u < 0
     initEnergy = jnp.sum(jnp.where(supercooled, (0 - u) * area * dx * Cw, 0.0))
-    Hi_A = Ice_min + (initEnergy / (910 * L_ice)) / jnp.max(area)
+    Hi_A = Ice_min + (initEnergy / (rho_ice * L_ice)) / jnp.max(area)
     u_A = jnp.where(Hi_A >= 0, jnp.where(supercooled, 0.0, u), u)
     u_A = u_A.at[0].set(jnp.where(Hi_A >= 0, 0.0, u_A[0]))
 
@@ -1331,8 +1334,11 @@ def mixing_step(u, depth, area, volume, dx, dt, Uw, ice, g=9.81, Cd=0.0013, W_st
         mask_pos = d_rho > 0
         any_pos = jnp.any(mask_pos)
         zb = jnp.argmax(mask_pos)
-        is_last = zb == (nx - 2)
-        stop_now = jnp.logical_or(jnp.logical_not(any_pos), is_last)
+        # The search may now entrain the deepest layer (zb == nx-2 ->
+        # layer nx-1). The numpy reference stopped there, so wind never
+        # reached the bottom cell; on Mendota a tiny bottom cell then went
+        # anoxic under a mixed column (2026-12-15, CLAUDE.md finding 32).
+        stop_now = jnp.logical_not(any_pos)
         do_update = jnp.logical_and(active, jnp.logical_not(stop_now))
 
         mask_le_zb = idx <= zb
@@ -1424,29 +1430,46 @@ def mixing_step(u, depth, area, volume, dx, dt, Uw, ice, g=9.81, Cd=0.0013, W_st
 # ---------------------------------------------------------------------------
 
 
-def convection_step(u, volume, denThresh=1e-3, max_outer=None):
+def convection_step(u, volume, denThresh=1e-3, max_outer=None, tracers=None):
+    """Convective overturn: adjacent layers with an unstable density step
+    (rho[i+1] < rho[i], |step| >= denThresh) are replaced by their
+    volume-weighted mean, swept until stable.
+
+    `tracers` (2026-12-14): optional tuple of other state variables given as
+    *concentrations*; each is merged with exactly the same pairwise
+    volume-weighted means as temperature (as MyLake's convection_v12_1a does
+    for its solutes and particles). Returns `u` when `tracers` is None
+    (unchanged behaviour), else `(u, tracers_out)`."""
     nx = u.shape[0]
     if max_outer is None:
         max_outer = 4 * nx
+    with_tracers = tracers is not None
+    tracers = tuple(tracers) if with_tracers else ()
 
-    def inner_body(dep, u):
+    def pair_merge(x, dep, unstable, v_lo, v_hi):
+        x_lo = x[dep]
+        x_hi = x[dep + 1]
+        merged = (x_lo * v_lo + x_hi * v_hi) / (v_lo + v_hi)
+        x = x.at[dep].set(jnp.where(unstable, merged, x_lo))
+        return x.at[dep + 1].set(jnp.where(unstable, merged, x_hi))
+
+    def inner_body(dep, carry):
+        u, trs = carry
         dens_u = calc_dens(u)
         d_lo = dens_u[dep]
         d_hi = dens_u[dep + 1]
         unstable = jnp.logical_and(d_hi < d_lo, jnp.abs(d_hi - d_lo) >= denThresh)
         v_lo = volume[dep]
         v_hi = volume[dep + 1]
-        u_lo = u[dep]
-        u_hi = u[dep + 1]
-        merged = (u_lo * v_lo + u_hi * v_hi) / (v_lo + v_hi)
-        u = u.at[dep].set(jnp.where(unstable, merged, u_lo))
-        u = u.at[dep + 1].set(jnp.where(unstable, merged, u_hi))
-        return u
+        u = pair_merge(u, dep, unstable, v_lo, v_hi)
+        trs = tuple(pair_merge(t, dep, unstable, v_lo, v_hi) for t in trs)
+        return (u, trs)
 
-    def outer_body(_, u):
-        return lax.fori_loop(0, nx - 1, inner_body, u)
+    def outer_body(_, carry):
+        return lax.fori_loop(0, nx - 1, inner_body, carry)
 
-    return lax.fori_loop(0, max_outer, outer_body, u)
+    u_out, tr_out = lax.fori_loop(0, max_outer, outer_body, (u, tracers))
+    return (u_out, tr_out) if with_tracers else u_out
 
 
 # ---------------------------------------------------------------------------
@@ -1532,8 +1555,11 @@ def temperature_step(state, forcing, geometry, params):
     )
 
     u, Hi, Hs, Hsi, ice, iceT, rho_snow = ice_module(
-        u, dt, dx, area, forcing["Tair"], forcing["CC"], forcing["ea"], forcing["Jsw"], forcing["Jlw"],
-        Uw_eff, forcing["Pa"], forcing["RH"], forcing["PP"], IceSnowAttCoeff,
+        # corrected air temperature and shortwave (at_factor, sw_factor), as in
+        # the heating module (2026-12-16, CLAUDE.md findings 35-36)
+        u, dt, dx, area, forcing["Tair"] * params["at_factor"], forcing["CC"], forcing["ea"],
+        forcing["Jsw"] * params["sw_factor"], forcing["Jlw"], Uw_eff, forcing["Pa"], forcing["RH"], forcing["PP"],
+        IceSnowAttCoeff,
         state.ice, params["dt_iceon_avg"], state.iceT, state.rho_snow, state.Hi, state.Hs, state.Hsi,
         eps=params["eps"], emissivity=params["emissivity"], sigma=params["sigma"], p2=params["p2"],
         Cd=params["Cd"], rho_new_snow=params["rho_new_snow"], rho_ice=params["rho_ice"],
@@ -1666,7 +1692,9 @@ def oxygen_boundary_step(u, o2, area, volume, dt, altitude, ice, Pa, Tair, Uw, t
     # row theta_sod; was theta_r, which still sets water-column respiration).
     piston_velocity_ice = 1e-5 / 86400
     k600 = k_vachon(Uw, area[0])
-    piston_velocity_open = kgas_factor * k600_to_kgas_o2(k600, Tair) / 86400
+    # Schmidt number from the surface WATER temperature (was air temperature
+    # until 2026-12-16, CLAUDE.md finding 34)
+    piston_velocity_open = kgas_factor * k600_to_kgas_o2(k600, u[0]) / 86400
     piston_velocity = jnp.where(ice, piston_velocity_ice, piston_velocity_open)
 
     o2_sat = do_sat_calc(u[0], baro=Pa, altitude=altitude)
@@ -1691,35 +1719,91 @@ def oxygen_boundary_step(u, o2, area, volume, dt, altitude, ice, Pa, Tair, Uw, t
 
 
 # ---------------------------------------------------------------------------
-# POC settling: matches `advection_diffusion_module_mylake` (line 3846),
-# an exponentially-fitted (Scharfetter-Gummel-style) advection-diffusion
-# tridiagonal, solved with the same differentiable Thomas algorithm as
-# the Crank-Nicolson diffusion. Note the reference's discretization does
-# NOT area/volume-weight this operator (only `area`/`volume` in the
-# signature aren't referenced in the body) -- reproduced as-is.
+# POC settling: fully implicit exponential (Scharfetter-Gummel-type) settling
+# + diffusion scheme of Dhamotharan, Gulliver & Stefan (1981, WRR 17:1125),
+# as implemented in MyLake v12 (`tridiag_HAD_v11` in solvemodel_v12.m).
+#
+# FIXED 2026-12-14 (CLAUDE.md finding 24). The port of MyLake's routine
+# (numpy reference `advection_diffusion_module_mylake` / `tridiag_HAD_v11`,
+# and this function until then) dropped the transpose of MyLake's
+# `Fi = spdiags(Gi,-1:1,Nz,Nz)'`: the upwind coefficient sat on the wrong
+# side, so particles settled UPWARD and the bed deposition term acted at the
+# surface cell (POC left the lake through the water surface; no sink at the
+# bed). It was also applied to layer masses, while MyLake solves
+# concentrations. This version uses MyLake's orientation and concentrations.
+# The numpy reference is intentionally left unchanged, so POC (and through
+# kd_light/O2 everything downstream) no longer matches it.
 # ---------------------------------------------------------------------------
 
 
-def poc_settling_step(pocr, pocl, kz, settling_rate_refractory, settling_rate_labile, dx, dt):
-    def solve_settling(poc, U):
-        Kz_face = 0.5 * (kz[:-1] + kz[1:])
-        theta = U * dt / dx
-        Pe_face = jnp.clip(U * dx / Kz_face, 1e-12, 700.0)
-        expPe = jnp.exp(Pe_face)
-        az_interior = theta * (1.0 + 1.0 / (expPe - 1.0))  # az[1:]
-        cz_interior = theta / (expPe - 1.0)  # cz[:-1]
-        az = jnp.concatenate([jnp.zeros(1), az_interior])
-        cz = jnp.concatenate([cz_interior, jnp.zeros(1)])
-        bz = 1.0 + az + cz
-        bz = bz.at[0].set(1.0 + theta + cz[0])
-        bz = bz.at[-1].set(1.0 + az[-1])
-        a = jnp.concatenate([jnp.zeros(1), -cz[:-1]])
-        c = jnp.concatenate([-az[1:], jnp.zeros(1)])
-        return _thomas_solve(a, bz, c, poc)
+def _settling_coeffs(kz, U, dx, dt):
+    """Face coefficients of the exponential scheme (index 0 = surface).
+    For the face between cell i and i+1 (i = 0..nx-2) the downward flux
+    times dt/dx is  af[i]*C[i] - cf[i]*C[i+1]  with
+        theta = U dt/dx,  Pe = U dx / K_face,
+        af = theta (1 + 1/(exp(Pe)-1)),  cf = theta / (exp(Pe)-1)
+    (paper eq. 10; af - cf = theta exactly)."""
+    K_face = 0.5 * (kz[:-1] + kz[1:])
+    theta = U * dt / dx
+    Pe = jnp.clip(U * dx / K_face, 1e-12, 700.0)
+    expPe = jnp.exp(Pe)
+    af = theta * (1.0 + 1.0 / (expPe - 1.0))
+    cf = theta / (expPe - 1.0)
+    return theta, af, cf
 
-    pocr_new = solve_settling(pocr, settling_rate_refractory)
-    pocl_new = solve_settling(pocl, settling_rate_labile)
-    return pocr_new, pocl_new
+
+def settle_concentration(C, kz, U, dx, dt):
+    """One implicit settling + diffusion step for a concentration profile C.
+
+    Row i (MyLake tridiag_HAD_v11 after its transpose):
+        -af[i-1] C[i-1] + (1 + af[i-1] + cf[i]) C[i] - cf[i] C[i+1] = C_old[i]
+    (MyLake writes the diagonal as 1 + a_above + c_below; identical, since
+    af - cf = theta on every face).
+    Surface (paper eq. 14a-b): no flux, b0 = 1 + theta + cf[0] = 1 + af[0].
+    Bed (eq. 14c-d): no diffusive flux; the settling flux theta*C[-1] leaves
+    the water column as deposition, b_N = 1 + af[-1] = 1 + cf[-1] + theta.
+    Returns (C_new, g) with g[i] = af[i] C_new[i] - cf[i] C_new[i+1] the
+    downward flux through the face below cell i times dt/dx (i < nx-1), and
+    g[-1] = theta * C_new[-1] the flux through the bed."""
+    theta, af, cf = _settling_coeffs(kz, U, dx, dt)
+    z1 = jnp.zeros(1)
+    a = jnp.concatenate([z1, -af])                     # coefficient of C[i-1]
+    c = jnp.concatenate([-cf, z1])                     # coefficient of C[i+1]
+    b = 1.0 + jnp.concatenate([z1, af]) + jnp.concatenate([cf, z1])
+    b = b.at[0].set(1.0 + af[0])                       # = 1 + theta + cf[0]
+    b = b.at[-1].set(1.0 + af[-1])                     # = 1 + cf[-1] + theta (deposition)
+    C_new = _thomas_solve(a, b, c, C)
+    g = jnp.concatenate([af * C_new[:-1] - cf * C_new[1:], theta * C_new[-1:]])
+    return C_new, g
+
+
+def poc_settling_step(pocr, pocl, kz, settling_rate_refractory, settling_rate_labile, dx, dt, volume):
+    """Settle the two POC pools (layer masses [g] in, layer masses out).
+
+    Solved on concentrations (mass / volume), as MyLake does. Because the
+    scheme carries concentrations and not area-weighted fluxes, the part of
+    the downward flux leaving cell i over the sloping lakebed (cell i wider
+    than cell i+1) does not reach cell i+1 -- it is deposited on the basin
+    side within cell i (MyLake books this as "funnelling" sedimentation);
+    the deepest cell deposits on the flat bed.
+
+    Returns (pocr_new, pocl_new, dep_pocr, dep_pocl): dep_* [g per step, per
+    layer] is the POC deposited on the lakebed within each layer,
+        dep[i] = (V[i] - V[i+1]) * g[i]   (sides, i < nx-1)
+        dep[-1] = V[-1] * g[-1]           (flat bed),
+    and sum(dep) equals the water-column POC lost in this step exactly.
+    (With an upward net flux g < 0 a side term is negative, i.e. the
+    concentration form creates mass there -- inherited from MyLake's
+    unweighted diffusion; small, reported as is.)"""
+    V_out = jnp.concatenate([volume[:-1] - volume[1:], volume[-1:]])
+
+    def one(P, U):
+        C_new, g = settle_concentration(P / volume, kz, U, dx, dt)
+        return C_new * volume, V_out * g
+
+    pocr_new, dep_r = one(pocr, settling_rate_refractory)
+    pocl_new, dep_l = one(pocl, settling_rate_labile)
+    return pocr_new, pocl_new, dep_r, dep_l
 
 
 # ---------------------------------------------------------------------------
@@ -1766,38 +1850,30 @@ def _prodcons_pd_matrices(y, consumption, npp, resp, beta):
     return p, d
 
 
-def compute_npp(u, area, H, TP, theta_npp, sw_to_par=2.114, P_max=1.5e-6, alpha_P=0.03, k_TP=60.0,
+def compute_npp(u, volume, H, TP, theta_npp, sw_to_par=2.114, P_max=3.0e-6, alpha_P=0.06, k_TP=60.0,
                 LIGHTUSEBYPHOTOS=0.3):
-    """Depth-resolved net primary production (same units `npp` has inside
-    `_prodcons_pd_matrices`/`_prodcons_single_layer` -- mol C/s, before the
-    `86400 s/day * 12.0 g/mol` conversion `prodcons_step`'s own
-    `npp_production` diagnostic applies), computed directly over the full
-    depth array *before* `prodcons_step()` is called, instead of being
-    recomputed per-layer inside its vmapped body. This mirrors the
-    "compute once outside, then feed the result in" pattern
-    `eddy_diffusivity_hendersonSellers()` already uses for `kz` before
-    `diffusion_step_wq()`/`poc_settling_step()` (see `full_step()` step 7
-    vs. step 11 below). Matches the light-limited-growth calculation
-    inside `prodcons_module_woDOCL`'s inner `fun()`
-    (`processBased_lakeModel_functions.py`, untouched reference) exactly --
-    same constants, same formula -- just lifted out of
-    `_prodcons_single_layer` so it no longer needs `area`/`H`/`TP`/
-    `theta_npp`/`sw_to_par` passed through it at all.
+    """Depth-resolved net primary production per layer [mol C s-1]:
 
-    P_max [mol C m-2 s-1], alpha_P [-] and k_TP [ug/L] are the reference's
-    hardcoded constants (1.5e-6, 0.03, 60); they are exposed as the
-    calibratable model_params `npp_pmax`, `npp_alpha`, `npp_k_tp` (defaults =
-    those constants, so results are unchanged unless they are set). The
-    model_params rows `p_max`/`IP` (different units) are not used.
-    LIGHTUSEBYPHOTOS [-] (fraction of ambient light used by phytoplankton) is
-    the model_params row of that name (default 0.3, the reference's hardcoded
-    value). It only enters as the product alpha_P * LIGHTUSEBYPHOTOS, so it
-    cannot be calibrated jointly with npp_alpha."""
+        NPP_i = P_max (1 - exp(-alpha_P f_L PAR_i / P_max)) TP/(k_TP + TP)
+                theta_npp^(T_i - 20) V_i
+
+    with P_max a VOLUMETRIC maximum rate [mol C m-3 s-1] and alpha_P the
+    volumetric initial slope [mol C m-3 s-1 per mol photons m-2 s-1].
+    Until 2026-12-16 (CLAUDE.md finding 34) the rate was multiplied by the
+    layer AREA, i.e. every layer in the light produced a full areal rate, so
+    whole-lake NPP scaled with the number of layers (halving dx doubled it).
+    The old areal parameters equal the new volumetric ones times the old
+    layer thickness (0.5 m): model_params.csv npp_pmax and npp_alpha were
+    multiplied by 2 for both lakes, which reproduces the earlier results.
+    Defaults 3.0e-6 / 0.06 are the old hardcoded 1.5e-6 / 0.03 for dx = 0.5 m.
+    k_TP [ug/L]; LIGHTUSEBYPHOTOS (f_L) enters only as alpha_P * f_L, so it
+    cannot be calibrated jointly with npp_alpha. PAR from H [W m-2] with
+    sw_to_par [umol J-1]."""
     PAR = H * sw_to_par / 1e6  # mol/m2/s
     P_I = P_max * (1 - jnp.exp(-(alpha_P * LIGHTUSEBYPHOTOS) * PAR / P_max))
     f_TP = TP / (k_TP + TP)
     temp_factor = theta_npp ** (u - 20)
-    return P_I * f_TP * temp_factor * area
+    return P_I * f_TP * temp_factor * volume
 
 
 @jax.custom_jvp
@@ -1898,9 +1974,9 @@ def prodcons_step(u, o2, docr, docl, pocr, pocl, volume, npp, dt, theta_r, k_hal
     depth-resolved net primary production from `compute_npp()`, called
     *before* this function -- see that function's docstring and
     `full_step()` -- rather than computed internally here. Returns
-    (o2, docr, docl, pocr, pocl, diagnostics_dict). The bottom layer
-    (index nx-1) is left unchanged -- see module docstring point 4."""
-    nx = u.shape[0]
+    (o2, docr, docl, pocr, pocl, diagnostics_dict). All layers react,
+    including the bottom one (the numpy reference skips it; module docstring
+    point 4)."""
 
     def per_layer(o2_i, docr_i, docl_i, pocr_i, pocl_i, u_i, volume_i, npp_i):
         return _prodcons_single_layer(
@@ -1910,25 +1986,74 @@ def prodcons_step(u, o2, docr, docl, pocr, pocl, volume, npp, dt, theta_r, k_hal
 
     y_new, diagnostics = jax.vmap(per_layer)(o2, docr, docl, pocr, pocl, u, volume, npp)
 
-    mask = jnp.arange(nx) < (nx - 1)
-    o2_new = jnp.where(mask, y_new[:, 0], o2)
-    docr_new = jnp.where(mask, y_new[:, 1], docr)
-    docl_new = jnp.where(mask, y_new[:, 2], docl)
-    pocr_new = jnp.where(mask, y_new[:, 3], pocr)
-    pocl_new = jnp.where(mask, y_new[:, 4], pocl)
+    o2_new, docr_new, docl_new, pocr_new, pocl_new = (y_new[:, k] for k in range(5))
 
     diag = dict(
-        docr_respiration=jnp.where(mask, diagnostics[:, 0], 0.0),
-        docl_respiration=jnp.where(mask, diagnostics[:, 1], 0.0),
-        pocr_respiration=jnp.where(mask, diagnostics[:, 2], 0.0),
-        pocl_respiration=jnp.where(mask, diagnostics[:, 3], 0.0),
-        npp_production=jnp.where(mask, diagnostics[:, 4], 0.0),
+        docr_respiration=diagnostics[:, 0],
+        docl_respiration=diagnostics[:, 1],
+        pocr_respiration=diagnostics[:, 2],
+        pocl_respiration=diagnostics[:, 3],
+        npp_production=diagnostics[:, 4],
     )
     return o2_new, docr_new, docl_new, pocr_new, pocl_new, diag
 
 
+# ---------------------------------------------------------------------------
+# Sediment organic carbon (2026-12-14, CLAUDE.md finding 28). Deposited POC
+# (poc_settling_step's dep_pocr + dep_pocl) accumulates in a sediment pool on
+# the lakebed area each layer touches; it is mineralized at a temperature-
+# and O2-dependent rate, consuming O2 from the water of that layer, and a
+# first-order fraction is buried (permanently removed):
+#
+#   dS/dt = dep/A_sed - k_m(T, O2) S - k_b S
+#   k_m   = k_sedc * theta_sod^(T-20) * O2/(k_half + O2)
+#   O2 demand = 32/12 * k_m S A_sed   (g O2; 1 mol O2 per mol C)
+#
+# S [g C m-2 of lakebed] is the state variable `sedc`. Anaerobic
+# mineralization is not represented: under anoxia carbon is stored and
+# mineralized (consuming O2) once O2 returns. This SOD is in addition to the
+# empirical background demand of oxygen_boundary_step (f_sod), which now
+# stands for older sediment carbon and should be recalibrated.
+# ---------------------------------------------------------------------------
+
+_SEDC_O2_CAP = 0.9   # at most this fraction of a layer's O2 is consumed by the pool per step
+
+
+def sediment_contact_area(area):
+    """Lakebed area [m2] within each layer: the sloping side between its own
+    and the next layer's area, plus the flat bottom under the deepest layer
+    (same geometry as sediment_area_per_volume and the POC deposition)."""
+    sides = jnp.maximum(area[:-1] - area[1:], 0.0)
+    return jnp.concatenate([sides, area[-1:]])
+
+
+def sediment_carbon_step(sedc, dep, o2, u, volume, area, dt, k_sedc, k_burial, theta_sod, k_half):
+    """One step of the sediment organic carbon pool. sedc [g C m-2], dep
+    [g C per layer this step], o2 [g per layer]. Semi-implicit (stable for
+    any dt); the O2 taken in one step is capped at _SEDC_O2_CAP of the
+    layer's O2 and the carbon mineralized is reduced accordingly, so the
+    carbon budget  sedc*A + dep = sedc_new*A + mineralized + buried  closes
+    exactly. Returns (sedc_new, o2_new, dict(sed_min [g C], sed_burial [g C],
+    o2_sed [g O2, negative])) per layer."""
+    A_sed = sediment_contact_area(area)
+    A_safe = jnp.maximum(A_sed, 1e-6)
+    C_o2 = jnp.maximum(o2, 0.0) / volume
+    k_m = k_sedc * theta_sod ** (u - 20.0) * C_o2 / (k_half + C_o2)
+    S_in = sedc + dep / A_safe
+    M_pot = dt * k_m * S_in / (1.0 + dt * (k_m + k_burial))          # g C m-2 this step
+    M_cap = _SEDC_O2_CAP * jnp.maximum(o2, 0.0) * (12.0 / 32.0) / A_safe
+    M = jnp.minimum(M_pot, M_cap)
+    S_new = (S_in - M) / (1.0 + dt * k_burial)
+    B = dt * k_burial * S_new
+    o2_sed = -(32.0 / 12.0) * M * A_sed
+    return S_new, o2 + o2_sed, dict(sed_min=M * A_sed, sed_burial=B * A_sed, o2_sed=o2_sed)
+
+
 def make_initial_state_full(u0, o2_0, docr_0, docl_0, pocr_0, pocl_0, nx, ice=False, Hi=0.0, Hs=0.0, Hsi=0.0,
-                             iceT=6.0, rho_snow=250.0, uvel0=None, vvel0=None):
+                             iceT=6.0, rho_snow=250.0, uvel0=None, vvel0=None, sedc0=25.0):
+    """`sedc0`: initial sediment organic carbon [g C m-2 of lakebed], scalar
+    or per layer (default 25, about the steady state of Ravn's deposition
+    with the default k_sedc/k_burial; spins up within ~1-2 years)."""
     state = make_initial_state(u0, nx, ice=ice, Hi=Hi, Hs=Hs, Hsi=Hsi, iceT=iceT, rho_snow=rho_snow,
                                 uvel0=uvel0, vvel0=vvel0)
     state["o2"] = jnp.asarray(o2_0, dtype=jnp.float64)
@@ -1936,12 +2061,17 @@ def make_initial_state_full(u0, o2_0, docr_0, docl_0, pocr_0, pocl_0, nx, ice=Fa
     state["docl"] = jnp.asarray(docl_0, dtype=jnp.float64)
     state["pocr"] = jnp.asarray(pocr_0, dtype=jnp.float64)
     state["pocl"] = jnp.asarray(pocl_0, dtype=jnp.float64)
+    state["sedc"] = jnp.broadcast_to(jnp.asarray(sedc0, dtype=jnp.float64), (nx,)) + 0.0
     return state
 
 
 def full_step(state, forcing, geometry, params):
-    """One full timestep: temperature + O2/DOCr/DOCl/POCr/POCl, matching
-    `run_wq_model`'s per-iteration order (see module docstring).
+    """One full timestep: temperature + O2/DOCr/DOCl/POCr/POCl. Order:
+    kd_light, OC loading, heating, ice, wind mixing, eddy diffusivity,
+    diffusion, POC settling, convection, O2 boundary (atmosphere + background
+    SOD), sediment organic carbon, reactions (NPP, respiration), outflow,
+    momentum. Until 2026-12-14 the O2 boundary came right after ice, as in
+    `run_wq_model` (module docstring); it now follows all transport.
 
     `geometry` extends the Phase-1 dict with: `hypso_weight`, `depth_mask`
     (= `depth < mean_depth`, static), `outflow_frac` (static -- see
@@ -1996,23 +2126,17 @@ def full_step(state, forcing, geometry, params):
 
     # 4. ice
     u, Hi, Hs, Hsi, ice, iceT, rho_snow = ice_module(
-        u, dt, dx, area, forcing["Tair"], forcing["CC"], forcing["ea"], forcing["Jsw"], forcing["Jlw"],
-        Uw_eff, forcing["Pa"], forcing["RH"], forcing["PP"], IceSnowAttCoeff,
+        # corrected air temperature and shortwave (at_factor, sw_factor), as in
+        # the heating module (2026-12-16, CLAUDE.md findings 35-36)
+        u, dt, dx, area, forcing["Tair"] * params["at_factor"], forcing["CC"], forcing["ea"],
+        forcing["Jsw"] * params["sw_factor"], forcing["Jlw"], Uw_eff, forcing["Pa"], forcing["RH"], forcing["PP"],
+        IceSnowAttCoeff,
         state.ice, params["dt_iceon_avg"], state.iceT, state.rho_snow, state.Hi, state.Hs, state.Hsi,
         eps=params["eps"], emissivity=params["emissivity"], sigma=params["sigma"], p2=params["p2"],
         Cd=params["Cd"], rho_new_snow=params["rho_new_snow"], rho_ice=params["rho_ice"],
         rho_fw=params["rho_fw"], Ice_min=params["Ice_min"], Cw=params["Cw"], L_ice=params["L_ice"],
         meltP=params["meltP"], K_ice=params["K_ice"],
     )
-
-    # 5. O2 boundary (atmospheric exchange + sediment oxygen demand)
-    o2_pre = o2   # O2 budget diagnostics (g per layer per step): see the `diagnostics` dict below
-    o2, atm_flux, do_consumption = oxygen_boundary_step(
-        u, o2, area, volume, dt, geometry["altitude"], ice, forcing["Pa"], forcing["Tair"], Uw_eff,
-        params["theta_sod"], params["f_sod"], params["d_thick"], params["kgas_factor"],
-    )
-    o2_atm = jnp.zeros_like(o2).at[0].set(atm_flux * dt)
-    o2_sod = (o2 - o2_pre) - o2_atm
 
     # 6. mixing (temperature + all 5 WQ tracers, as concentrations)
     o2_pre = o2
@@ -2051,25 +2175,58 @@ def full_step(state, forcing, geometry, params):
     o2_diff = o2 - o2_pre
 
     # 9. POC settling
-    pocr, pocl = poc_settling_step(
-        pocr, pocl, kz, params["settling_rate_refractory"], params["settling_rate_labile"], dx, dt,
+    pocr, pocl, dep_pocr, dep_pocl = poc_settling_step(
+        pocr, pocl, kz, params["settling_rate_refractory"], params["settling_rate_labile"], dx, dt, volume,
     )
 
-    # 10. convection (temperature only), this checks for density instabilities
-    u = convection_step(u, volume, denThresh=params["denThresh"], max_outer=params["max_conv_passes"])
+    # 10. convection: density instabilities are removed by volume-weighted
+    # mixing of adjacent layers; O2, DOCr/DOCl and POCr/POCl are mixed with
+    # the same merges (as concentrations; 2026-12-14, CLAUDE.md finding 26)
+    u_preconv = u
+    o2_pre = o2
+    u, (o2c, docrc, doclc, pocrc, poclc) = convection_step(
+        u, volume, denThresh=params["denThresh"], max_outer=params["max_conv_passes"],
+        tracers=(o2 / volume, docr / volume, docl / volume, pocr / volume, pocl / volume),
+    )
+    o2, docr, docl, pocr, pocl = o2c * volume, docrc * volume, doclc * volume, pocrc * volume, poclc * volume
+    conv_dT = u - u_preconv
+    o2_conv = o2 - o2_pre
+
+    # 10b. O2 boundary (atmospheric exchange + background sediment oxygen
+    # demand), after all transport of the step (order changed 2026-12-14,
+    # CLAUDE.md finding 29; it was step 5, before wind mixing)
+    o2_pre = o2   # O2 budget diagnostics (g per layer per step): see the `diagnostics` dict below
+    o2, atm_flux, do_consumption = oxygen_boundary_step(
+        u, o2, area, volume, dt, geometry["altitude"], ice, forcing["Pa"], forcing["Tair"], Uw_eff,
+        params["theta_sod"], params["f_sod"], params["d_thick"], params["kgas_factor"],
+    )
+    o2_atm = jnp.zeros_like(o2).at[0].set(atm_flux * dt)
+    o2_sod = (o2 - o2_pre) - o2_atm
+
+    # 10c. sediment organic carbon: deposited POC is mineralized (consuming O2
+    # of the overlying layer) or buried
+    o2_pre = o2
+    sedc, o2, sed_diag = sediment_carbon_step(
+        state.sedc, dep_pocr + dep_pocl, o2, u, volume, area, dt,
+        params["k_sedc"], params["k_burial"], params["theta_sod"], params["k_half"],
+    )
+    o2_sedc = o2 - o2_pre
 
     # 11. production/consumption reactions
     albedo = jnp.where(ice, 0.3, 0.1)
+    # light for NPP uses the same corrected shortwave as the heating module
+    # (sw_factor; 2026-12-16, CLAUDE.md finding 34)
+    Jsw_eff = forcing["Jsw"] * params["sw_factor"]
     H = jnp.where(
-        ice, IceSnowAttCoeff * forcing["Jsw"] * jnp.exp(-kd_light * depth),
-        (1 - albedo) * forcing["Jsw"] * jnp.exp(-kd_light * depth),
+        ice, IceSnowAttCoeff * Jsw_eff * jnp.exp(-kd_light * depth),
+        (1 - albedo) * Jsw_eff * jnp.exp(-kd_light * depth),
     )
     # Depth-resolved NPP, computed once here (before prodcons_step) rather
     # than recomputed per-layer inside it -- the same "compute outside,
     # feed the result in" pattern step 7 above uses for `kz` before
     # `diffusion_step_wq()`/`poc_settling_step()`. See compute_npp()'s
     # docstring.
-    npp = compute_npp(u, area, H, forcing["TP"], params["theta_npp"], P_max=params["npp_pmax"],
+    npp = compute_npp(u, volume, H, forcing["TP"], params["theta_npp"], P_max=params["npp_pmax"],
                       alpha_P=params["npp_alpha"], k_TP=params["npp_k_tp"],
                       LIGHTUSEBYPHOTOS=params["LIGHTUSEBYPHOTOS"])
     o2_pre = o2
@@ -2080,8 +2237,8 @@ def full_step(state, forcing, geometry, params):
         params["beta_oc"],
     )
     o2_bio = o2 - o2_pre
-    # gross O2 production of NPP (32 g O2 per mol C; bottom layer excluded like prodcons_step)
-    o2_npp = jnp.where(jnp.arange(o2.shape[0]) < o2.shape[0] - 1, npp * 32.0 * dt, 0.0)
+    # gross O2 production of NPP (32 g O2 per mol C)
+    o2_npp = npp * 32.0 * dt
 
     # 12. hydrologic outflow (DOC/POC only, not O2)
     outflow_frac = geometry["outflow_frac"]
@@ -2100,14 +2257,14 @@ def full_step(state, forcing, geometry, params):
     )
 
     # Key order must match make_initial_state_full()'s (u,kz,ice,Hi,Hs,Hsi,
-    # iceT,rho_snow,uvel,vvel,o2,docr,docl,pocr,pocl) -- LakeState's pytree
+    # iceT,rho_snow,uvel,vvel,E_seiche,o2,docr,docl,pocr,pocl,sedc) -- LakeState's pytree
     # registration uses dict insertion order, and `lax.scan` requires the
     # carry's pytree structure (incl. key order) to stay identical between
     # the initial carry and every step's output.
     new_state = LakeState(
         u=u, kz=kz, ice=ice, Hi=Hi, Hs=Hs, Hsi=Hsi, iceT=iceT, rho_snow=rho_snow,
         uvel=uvel, vvel=vvel, E_seiche=E_seiche,
-        o2=o2, docr=docr, docl=docl, pocr=pocr, pocl=pocl,
+        o2=o2, docr=docr, docl=docl, pocr=pocr, pocl=pocl, sedc=sedc,
     )
     diagnostics = dict(
         kd_light=kd_light, atm_flux=atm_flux, kz_process=kz_process, ri_process=ri_process,
@@ -2115,12 +2272,20 @@ def full_step(state, forcing, geometry, params):
         # O2 budget per layer and step [g O2]; they add up exactly to the O2
         # change of the step (o2_new - o2_old). o2_bio = NPP production minus
         # respiration (o2_npp is its gross production part).
-        o2_atm=o2_atm, o2_sod=o2_sod, o2_mix=o2_mix, o2_diff=o2_diff, o2_bio=o2_bio, o2_npp=o2_npp,
+        o2_atm=o2_atm, o2_sod=o2_sod, o2_mix=o2_mix, o2_diff=o2_diff, o2_sedc=o2_sedc, o2_conv=o2_conv,
+        o2_bio=o2_bio, o2_npp=o2_npp,
+        # sediment organic carbon pool this step, per layer [g C]
+        sed_min=sed_diag["sed_min"], sed_burial=sed_diag["sed_burial"],
         # wind-mixing (mixing_step) diagnostics: energy input and use [J], layers
         # fully merged, fraction of the last layer entrained, mixed-layer depth [m]
         mix_KE0=mix_diag["KE0"], mix_KE_used=mix_diag["KE_used"], mix_n_full=mix_diag["n_full"],
         mix_kp_partial=mix_diag["kp_partial"], mix_mld=mix_diag["mld"],
         mix_ke_scale=mix_diag["ke_scale"], mix_KE_diss=mix_diag["KE_diss"],
+        # POC deposited on the lakebed within each layer this step [g]
+        # (sides + flat bed under the deepest layer; see poc_settling_step)
+        dep_pocr=dep_pocr, dep_pocl=dep_pocl,
+        # temperature change by convective overturn this step [degC]
+        conv_dT=conv_dT,
     )
     return new_state, diagnostics
 
@@ -2211,23 +2376,17 @@ def full_step_mcl(state, forcing, geometry, params, kz_override=None, mix_overri
 
     # 4. ice
     u, Hi, Hs, Hsi, ice, iceT, rho_snow = ice_module(
-        u, dt, dx, area, forcing["Tair"], forcing["CC"], forcing["ea"], forcing["Jsw"], forcing["Jlw"],
-        Uw_eff, forcing["Pa"], forcing["RH"], forcing["PP"], IceSnowAttCoeff,
+        # corrected air temperature and shortwave (at_factor, sw_factor), as in
+        # the heating module (2026-12-16, CLAUDE.md findings 35-36)
+        u, dt, dx, area, forcing["Tair"] * params["at_factor"], forcing["CC"], forcing["ea"],
+        forcing["Jsw"] * params["sw_factor"], forcing["Jlw"], Uw_eff, forcing["Pa"], forcing["RH"], forcing["PP"],
+        IceSnowAttCoeff,
         state.ice, params["dt_iceon_avg"], state.iceT, state.rho_snow, state.Hi, state.Hs, state.Hsi,
         eps=params["eps"], emissivity=params["emissivity"], sigma=params["sigma"], p2=params["p2"],
         Cd=params["Cd"], rho_new_snow=params["rho_new_snow"], rho_ice=params["rho_ice"],
         rho_fw=params["rho_fw"], Ice_min=params["Ice_min"], Cw=params["Cw"], L_ice=params["L_ice"],
         meltP=params["meltP"], K_ice=params["K_ice"],
     )
-
-    # 5. O2 boundary (atmospheric exchange + sediment oxygen demand)
-    o2_pre = o2   # O2 budget diagnostics (g per layer per step): see the `diagnostics` dict below
-    o2, atm_flux, do_consumption = oxygen_boundary_step(
-        u, o2, area, volume, dt, geometry["altitude"], ice, forcing["Pa"], forcing["Tair"], Uw_eff,
-        params["theta_sod"], params["f_sod"], params["d_thick"], params["kgas_factor"],
-    )
-    o2_atm = jnp.zeros_like(o2).at[0].set(atm_flux * dt)
-    o2_sod = (o2 - o2_pre) - o2_atm
 
     # 6. mixing (temperature + all 5 WQ tracers, as concentrations)
     o2_pre = o2
@@ -2275,25 +2434,58 @@ def full_step_mcl(state, forcing, geometry, params, kz_override=None, mix_overri
     o2_diff = o2 - o2_pre
 
     # 9. POC settling
-    pocr, pocl = poc_settling_step(
-        pocr, pocl, kz, params["settling_rate_refractory"], params["settling_rate_labile"], dx, dt,
+    pocr, pocl, dep_pocr, dep_pocl = poc_settling_step(
+        pocr, pocl, kz, params["settling_rate_refractory"], params["settling_rate_labile"], dx, dt, volume,
     )
 
-    # 10. convection (temperature only), this checks for density instabilities
-    u = convection_step(u, volume, denThresh=params["denThresh"], max_outer=params["max_conv_passes"])
+    # 10. convection: density instabilities are removed by volume-weighted
+    # mixing of adjacent layers; O2, DOCr/DOCl and POCr/POCl are mixed with
+    # the same merges (as concentrations; 2026-12-14, CLAUDE.md finding 26)
+    u_preconv = u
+    o2_pre = o2
+    u, (o2c, docrc, doclc, pocrc, poclc) = convection_step(
+        u, volume, denThresh=params["denThresh"], max_outer=params["max_conv_passes"],
+        tracers=(o2 / volume, docr / volume, docl / volume, pocr / volume, pocl / volume),
+    )
+    o2, docr, docl, pocr, pocl = o2c * volume, docrc * volume, doclc * volume, pocrc * volume, poclc * volume
+    conv_dT = u - u_preconv
+    o2_conv = o2 - o2_pre
+
+    # 10b. O2 boundary (atmospheric exchange + background sediment oxygen
+    # demand), after all transport of the step (order changed 2026-12-14,
+    # CLAUDE.md finding 29; it was step 5, before wind mixing)
+    o2_pre = o2   # O2 budget diagnostics (g per layer per step): see the `diagnostics` dict below
+    o2, atm_flux, do_consumption = oxygen_boundary_step(
+        u, o2, area, volume, dt, geometry["altitude"], ice, forcing["Pa"], forcing["Tair"], Uw_eff,
+        params["theta_sod"], params["f_sod"], params["d_thick"], params["kgas_factor"],
+    )
+    o2_atm = jnp.zeros_like(o2).at[0].set(atm_flux * dt)
+    o2_sod = (o2 - o2_pre) - o2_atm
+
+    # 10c. sediment organic carbon: deposited POC is mineralized (consuming O2
+    # of the overlying layer) or buried
+    o2_pre = o2
+    sedc, o2, sed_diag = sediment_carbon_step(
+        state.sedc, dep_pocr + dep_pocl, o2, u, volume, area, dt,
+        params["k_sedc"], params["k_burial"], params["theta_sod"], params["k_half"],
+    )
+    o2_sedc = o2 - o2_pre
 
     # 11. production/consumption reactions
     albedo = jnp.where(ice, 0.3, 0.1)
+    # light for NPP uses the same corrected shortwave as the heating module
+    # (sw_factor; 2026-12-16, CLAUDE.md finding 34)
+    Jsw_eff = forcing["Jsw"] * params["sw_factor"]
     H = jnp.where(
-        ice, IceSnowAttCoeff * forcing["Jsw"] * jnp.exp(-kd_light * depth),
-        (1 - albedo) * forcing["Jsw"] * jnp.exp(-kd_light * depth),
+        ice, IceSnowAttCoeff * Jsw_eff * jnp.exp(-kd_light * depth),
+        (1 - albedo) * Jsw_eff * jnp.exp(-kd_light * depth),
     )
     # Depth-resolved NPP, computed once here (before prodcons_step) rather
     # than recomputed per-layer inside it -- the same "compute outside,
     # feed the result in" pattern step 7 above uses for `kz` before
     # `diffusion_step_wq()`/`poc_settling_step()`. See compute_npp()'s
     # docstring.
-    npp = compute_npp(u, area, H, forcing["TP"], params["theta_npp"], P_max=params["npp_pmax"],
+    npp = compute_npp(u, volume, H, forcing["TP"], params["theta_npp"], P_max=params["npp_pmax"],
                       alpha_P=params["npp_alpha"], k_TP=params["npp_k_tp"],
                       LIGHTUSEBYPHOTOS=params["LIGHTUSEBYPHOTOS"])
     o2_pre = o2
@@ -2304,8 +2496,8 @@ def full_step_mcl(state, forcing, geometry, params, kz_override=None, mix_overri
         params["beta_oc"],
     )
     o2_bio = o2 - o2_pre
-    # gross O2 production of NPP (32 g O2 per mol C; bottom layer excluded like prodcons_step)
-    o2_npp = jnp.where(jnp.arange(o2.shape[0]) < o2.shape[0] - 1, npp * 32.0 * dt, 0.0)
+    # gross O2 production of NPP (32 g O2 per mol C)
+    o2_npp = npp * 32.0 * dt
 
     # 12. hydrologic outflow (DOC/POC only, not O2)
     outflow_frac = geometry["outflow_frac"]
@@ -2324,14 +2516,14 @@ def full_step_mcl(state, forcing, geometry, params, kz_override=None, mix_overri
     )
 
     # Key order must match make_initial_state_full()'s (u,kz,ice,Hi,Hs,Hsi,
-    # iceT,rho_snow,uvel,vvel,o2,docr,docl,pocr,pocl) -- LakeState's pytree
+    # iceT,rho_snow,uvel,vvel,E_seiche,o2,docr,docl,pocr,pocl,sedc) -- LakeState's pytree
     # registration uses dict insertion order, and `lax.scan` requires the
     # carry's pytree structure (incl. key order) to stay identical between
     # the initial carry and every step's output.
     new_state = LakeState(
         u=u, kz=kz, ice=ice, Hi=Hi, Hs=Hs, Hsi=Hsi, iceT=iceT, rho_snow=rho_snow,
         uvel=uvel, vvel=vvel, E_seiche=E_seiche,
-        o2=o2, docr=docr, docl=docl, pocr=pocr, pocl=pocl,
+        o2=o2, docr=docr, docl=docl, pocr=pocr, pocl=pocl, sedc=sedc,
     )
     diagnostics = dict(
         kd_light=kd_light, atm_flux=atm_flux, kz_process=kz_process, ri_process=ri_process,
@@ -2339,12 +2531,20 @@ def full_step_mcl(state, forcing, geometry, params, kz_override=None, mix_overri
         # O2 budget per layer and step [g O2]; they add up exactly to the O2
         # change of the step (o2_new - o2_old). o2_bio = NPP production minus
         # respiration (o2_npp is its gross production part).
-        o2_atm=o2_atm, o2_sod=o2_sod, o2_mix=o2_mix, o2_diff=o2_diff, o2_bio=o2_bio, o2_npp=o2_npp,
+        o2_atm=o2_atm, o2_sod=o2_sod, o2_mix=o2_mix, o2_diff=o2_diff, o2_sedc=o2_sedc, o2_conv=o2_conv,
+        o2_bio=o2_bio, o2_npp=o2_npp,
+        # sediment organic carbon pool this step, per layer [g C]
+        sed_min=sed_diag["sed_min"], sed_burial=sed_diag["sed_burial"],
         # wind-mixing (mixing_step) diagnostics: energy input and use [J], layers
         # fully merged, fraction of the last layer entrained, mixed-layer depth [m]
         mix_KE0=mix_diag["KE0"], mix_KE_used=mix_diag["KE_used"], mix_n_full=mix_diag["n_full"],
         mix_kp_partial=mix_diag["kp_partial"], mix_mld=mix_diag["mld"],
         mix_ke_scale=mix_diag["ke_scale"], mix_KE_diss=mix_diag["KE_diss"],
+        # POC deposited on the lakebed within each layer this step [g]
+        # (sides + flat bed under the deepest layer; see poc_settling_step)
+        dep_pocr=dep_pocr, dep_pocl=dep_pocl,
+        # temperature change by convective overturn this step [degC]
+        conv_dT=conv_dT,
     )
     return new_state, diagnostics
 
@@ -2504,8 +2704,9 @@ def default_params(model_params: dict, ice_and_snow: dict = None,
         # multiplier (oxygen_boundary_step). Optional rows; the defaults are
         # the reference's hardcoded values, so older model_params.csv files
         # give unchanged results.
-        npp_pmax=float(model_params.get("npp_pmax", 1.5e-6)),
-        npp_alpha=float(model_params.get("npp_alpha", 0.03)),
+        # volumetric since 2026-12-16 (compute_npp; finding 34)
+        npp_pmax=float(model_params.get("npp_pmax", 3.0e-6)),
+        npp_alpha=float(model_params.get("npp_alpha", 0.06)),
         npp_k_tp=float(model_params.get("npp_k_tp", 60.0)),
         kgas_factor=float(model_params.get("kgas_factor", 1.0)),
         # resp_*/settling_rate_* are day^-1 / m day^-1 in model_params.csv; run_wq_model (via
@@ -2514,6 +2715,10 @@ def default_params(model_params: dict, ice_and_snow: dict = None,
         resp_docl=float(model_params["resp_docl"]) / 86400,
         resp_pocr=float(model_params["resp_pocr"]) / 86400,
         resp_pocl=float(model_params["resp_pocl"]) / 86400,
+        # sediment organic carbon pool (sediment_carbon_step): mineralization
+        # rate at 20 degC and burial rate, both day^-1 in model_params.csv
+        k_sedc=float(model_params.get("k_sedc", 0.01)) / 86400,
+        k_burial=float(model_params.get("k_burial", 0.001)) / 86400,
         prop_oc_docr=float(model_params["prop_oc_docr"]),
         prop_oc_docl=float(model_params["prop_oc_docl"]),
         prop_oc_pocr=float(model_params["prop_oc_pocr"]),

@@ -131,7 +131,9 @@ def test_gradient_exact():
         lf = jax.jit(loss)
         res = []
         for part, (i, j) in (("mult", (2, 0)), ("add", (1, 0))):
-            e = 1e-4
+            # small step: a 1e-4 step can straddle a discrete event (mixing/convection
+            # threshold) in the 5-day trajectory and give a kink-polluted FD (2026-12-14)
+            e = 1e-6
             cp = dict(c0); cm = dict(c0)
             cp[part] = c0[part].at[i, j].add(e); cm[part] = c0[part].at[i, j].add(-e)
             fd = (float(lf(cp)) - float(lf(cm))) / (2 * e)

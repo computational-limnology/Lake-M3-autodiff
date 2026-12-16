@@ -170,7 +170,10 @@ def main():
     ap.add_argument("--params", default=None,
                     help="comma list (default: parameters of <lake>/calibration_result.csv)")
     ap.add_argument("--variables", default="temp", help="comma list from temp,o2,doc,poc,kd (default temp)")
-    ap.add_argument("--temp-obs", default="profiles", help="temperature observations (default profiles)")
+    ap.add_argument("--temp-obs", default="profiles", choices=("all", "profiles", "hf"),
+                    help="temperature observations (default profiles)")
+    ap.add_argument("--o2-obs", default="all", choices=("all", "profiles", "hf"),
+                    help="oxygen observations: all (default), profiles or hf (needs data_tools.py flag-hf-wq)")
     ap.add_argument("--threshold", type=float, default=10.0, help="alarm if |gradient| > this (default 10)")
     ap.add_argument("--record-end", default=None, help="shorten the record (date), e.g. for a quick test")
     ap.add_argument("--years", default=None, help="restrict to these window years (comma list)")
@@ -193,7 +196,7 @@ def main():
                   else default_param_names(lake_dir))
     variables = [v.strip() for v in a.variables.split(",") if v.strip()]
 
-    S = W.build_setup(lake_dir, record_end=a.record_end, temp_obs=a.temp_obs)
+    S = W.build_setup(lake_dir, record_end=a.record_end, temp_obs=a.temp_obs, o2_obs=a.o2_obs)
     missing = [p for p in names if S["params"].get(p) is None]
     if missing:
         raise SystemExit(f"parameters not in model params: {missing}")

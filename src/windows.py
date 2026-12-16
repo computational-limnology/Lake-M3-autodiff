@@ -86,7 +86,7 @@ STATE_KEYS = None  # LakeState key order, set by build_setup (pytree structure m
 # setup
 # ---------------------------------------------------------------------------
 
-def build_setup(lake_dir, record_end=None, temp_obs="profiles", load_obs=True):
+def build_setup(lake_dir, record_end=None, temp_obs="profiles", load_obs=True, o2_obs="all"):
     """Everything a windowed run needs, read from a lake folder the same way
     calibrate_M3_jax.py does. `record_end` (date) shortens the record."""
     global STATE_KEYS
@@ -125,7 +125,8 @@ def build_setup(lake_dir, record_end=None, temp_obs="profiles", load_obs=True):
         obs = None
         if load_obs:
             from calibrate_M3_jax import load_observations
-            obs = load_observations("./", depth, volume, start, step_times, dt, run_config=rc, temp_obs=temp_obs)
+            obs = load_observations("./", depth, volume, start, step_times, dt, run_config=rc, temp_obs=temp_obs,
+                                    o2_obs=o2_obs)
     finally:
         os.chdir(cwd)
     STATE_KEYS = list(s0.keys())
@@ -226,7 +227,8 @@ def reference_states(setup, theta=None, cache=None, days_per_call=365):
     key = _theta_key(theta, setup["n_steps"])
     if cache and os.path.exists(cache):
         with np.load(cache) as d:
-            if str(d["_key"]) == key:
+            # a cache written before a state variable was added (e.g. sedc) is recomputed
+            if str(d["_key"]) == key and set(setup["s0"].keys()) <= set(d.files):
                 return {k: np.asarray(d[k]) for k in d.files if not k.startswith("_")}
     geom, params = setup["geom"], setup["params"]
     p = _apply_theta(params, theta)
