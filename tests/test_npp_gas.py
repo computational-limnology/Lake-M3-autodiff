@@ -40,7 +40,7 @@ def test_npp_independent_of_layer_thickness():
 
 def test_schmidt_uses_water_temperature():
     n = 10
-    area = jnp.linspace(1e6, 1e5, n); vol = area * 0.5
+    area = jnp.linspace(1e6, 1e5, n + 1); vol = J.layer_mean_area(area) * 0.5   # interface areas
     o2 = vol * 8.0
     base = dict(area=area, volume=vol, dt=3600.0, altitude=100.0, ice=False, Pa=101325.0, Uw=5.0,
                 theta_sod=1.08, f_sod=0.0, d_thick=1e-3)

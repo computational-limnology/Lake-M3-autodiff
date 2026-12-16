@@ -74,7 +74,7 @@ from processBased_lakeModel_functions import (
     provide_phosphorus, provide_carbon, get_lake_config, get_model_params, get_run_config,
     get_ice_and_snow,
 )
-from jax_lakeModel_functions import default_params, default_geometry_wq
+from jax_lakeModel_functions import hypsography_layers, default_params, default_geometry_wq
 from run_M3_jax import build_forcing_series, add_wq_forcing_series
 from data_tools import mcl_path
 from train_M3_mcl_jax import (
@@ -211,7 +211,7 @@ def main():
     # lake_config.csv no longer has a WindSpeed multiplier.
     windfactor = 1.0  # meteo wind used unscaled by provide_meteorology()
     nx = int(run_config["nx"]); dt = float(run_config["dt"]); dx = float(run_config["dx"])
-    area, depth, volume, hypso_weight = get_hypsography(
+    area, depth, volume, hypso_weight, area_face = hypsography_layers(
         hypsofile=run_config["hypso_ini_file"], dx=dx, nx=nx, outflow_depth=float(lake_config["outflow_depth"]),
     )
 
@@ -244,10 +244,10 @@ def main():
     forcing = build_forcing_series(meteo_all, step_times)
     forcing = add_wq_forcing_series(forcing, tp_boundary, carbon_data, step_times)
 
-    mean_depth = float(np.sum(volume) / np.max(area))
+    mean_depth = float(np.sum(volume) / area_face[0])
     hydro_res_time_hr = float(model_params["hydro_res_time"]) * 8760
     geometry = default_geometry_wq(
-        area=area, depth=depth, volume=volume, dx=dx, dt=dt, latitude=float(lake_config["Latitude"]),
+        area=area, area_face=area_face, depth=depth, volume=volume, dx=dx, dt=dt, latitude=float(lake_config["Latitude"]),
         altitude=float(lake_config["Elevation"]), hypso_weight=hypso_weight, mean_depth=mean_depth,
         hydro_res_time_hr=hydro_res_time_hr,
     )

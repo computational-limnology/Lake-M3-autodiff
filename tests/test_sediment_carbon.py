@@ -21,13 +21,13 @@ K_M, K_B, THETA, KH = 0.01 / 86400, 0.001 / 86400, 1.11, 0.5
 
 
 def _geom(n=30):
-    area = jnp.linspace(1.7e6, 2e4, n)
-    return area, area * 0.5
+    area = jnp.linspace(1.7e6, 2e4, n + 1)          # interface areas (nx+1)
+    return area, J.layer_mean_area(area) * 0.5
 
 
 def test_unit_balances():
     area, vol = _geom()
-    n = area.shape[0]
+    n = vol.shape[0]
     rng = np.random.default_rng(0)
     S = jnp.asarray(rng.uniform(5, 50, n)); dep = jnp.asarray(rng.uniform(0, 2e3, n))
     o2 = vol * jnp.asarray(rng.uniform(0, 12, n)).at[3].set(0.0).at[4].set(0.01)
@@ -71,7 +71,7 @@ def test_full_step_budgets_and_bottom_layer():
     run = jax.jit(lambda s, F: lax.scan(lambda s, f: (J.full_step(s, f, S0["geom"], S0["params"])[0], None), s, F))
     s0, _ = run(S0["s0"], Fs)
     F = {k: jnp.asarray(v[i0:i0 + 24 * 30]) for k, v in S0["forcing"].items()}
-    A = J.sediment_contact_area(S0["geom"]["area"])
+    A = J.sediment_contact_area(S0["geom"]["area_face"])
     o2keys = ("o2_atm", "o2_sod", "o2_mix", "o2_diff", "o2_sedc", "o2_conv", "o2_bio")
 
     def step(s, f):

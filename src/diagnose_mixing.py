@@ -268,7 +268,7 @@ def parts_bc(S, zmin, split, window_start, window_steps, spinup_days):
     attr = pd.DataFrame(rows).set_index(["process", "split"])
 
     # C. energy log (process windows, after the spin-up)
-    area0 = float(np.asarray(S["geom"]["area"])[0])
+    area0 = float(np.asarray(S["geom"]["area_face"])[0])
     recs = []
     for b, r in enumerate(win.itertuples()):
         tt = r.start + pd.to_timedelta(np.arange(window_steps), unit="h")

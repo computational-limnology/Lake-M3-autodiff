@@ -850,7 +850,7 @@ def ice_module(
 
     # ---- candidate A: ice starts forming this step -----------------------
     supercooled = u < 0
-    initEnergy = jnp.sum(jnp.where(supercooled, (0 - u) * area * dx * Cw, 0.0))
+    initEnergy = jnp.sum(jnp.where(supercooled, (0 - u) * layer_mean_area(area) * dx * Cw, 0.0))
     Hi_A = Ice_min + (initEnergy / (rho_ice * L_ice)) / jnp.max(area)
     u_A = jnp.where(Hi_A >= 0, jnp.where(supercooled, 0.0, u), u)
     u_A = u_A.at[0].set(jnp.where(Hi_A >= 0, 0.0, u_A[0]))
@@ -978,8 +978,14 @@ def _flux_form_coeffs(area, kz, dx, dt):
     """Build the flux-form Crank-Nicolson tridiagonal coefficients shared
     by every diffused tracer (temperature, O2, DOCr, DOCl all share the
     same `area`/`kz`/`dx`/`dt` -- only the right-hand side differs), so
-    this is computed once per step and reused via `_diffuse_tracer`."""
-    A_face = 0.5 * (area[:-1] + area[1:])
+    this is computed once per step and reused via `_diffuse_tracer`.
+
+    `area` are the nx+1 INTERFACE areas (geometry["area_face"]): the flux
+    through the interface between layers i and i+1 uses A_{i+1/2}, and the
+    storage term uses the layer volume V_i = (A_{i-1/2} + A_{i+1/2}) dx / 2
+    (= geometry["volume"]), so the scheme conserves sum(V_i C_i) exactly
+    (2026-12-16, CLAUDE.md finding 37)."""
+    A_face = area[1:-1]
     K_face = 0.5 * (kz[:-1] + kz[1:])
 
     A_l = jnp.concatenate([jnp.zeros(1), A_face])
@@ -987,7 +993,7 @@ def _flux_form_coeffs(area, kz, dx, dt):
     A_r = jnp.concatenate([A_face, jnp.zeros(1)])
     K_r = jnp.concatenate([K_face, jnp.zeros(1)])
 
-    denom = area * dx * dx
+    denom = layer_mean_area(area) * dx * dx
     sub = (A_l * K_l) / denom
     sup = (A_r * K_r) / denom
     diag = -(sup + sub)
@@ -1108,19 +1114,20 @@ def _momentum_diffusion_step(uvel, vvel, kz, area, dx, dt, tau_x, tau_y, rho_0):
 _FRICTION_SPEED_EPS = 1e-4
 
 
+def layer_mean_area(area_face):
+    """Mean horizontal area of each layer from the nx+1 interface areas,
+    (A_{i-1/2} + A_{i+1/2}) / 2, so that layer_mean_area * dx is exactly
+    the layer volume geometry["volume"] (trapezoid rule)."""
+    return 0.5 * (area_face[:-1] + area_face[1:])
+
+
 def sediment_area_per_volume(area, dx):
     """Sediment (lakebed) area each layer is in contact with, per unit
-    layer volume [1/m]. Layer i touches the sloping basin side between its
-    own area and the next layer's area, `area[i] - area[i+1]`; the deepest
-    layer also sits on the flat bottom, `area[-1]`. Dividing by the layer
-    volume `area[i] * dx` turns a bottom stress [N/m2] acting on that
-    sediment area into a momentum tendency for the whole layer. `area` is
-    given at layer centres (see `get_hypsography`), so the side term is the
-    centre-to-centre area difference -- a first-order approximation of the
-    sediment area within each layer, exact for a linear hypsography."""
-    sides = jnp.maximum(area[:-1] - area[1:], 0.0)
-    contact = jnp.concatenate([sides, area[-1:]])
-    return contact / (area * dx)
+    layer volume [1/m], from the nx+1 interface areas: `sediment_contact_area`
+    divided by the layer volume `layer_mean_area * dx`. Turns a bottom
+    stress [N/m2] acting on that sediment area into a momentum tendency for
+    the whole layer (and gives (1/A)(dA/dz) for the seiche dissipation)."""
+    return sediment_contact_area(area) / (layer_mean_area(area) * dx)
 
 
 def _boundary_friction_step(uvel, vvel, area, dx, dt, cd_bottom):
@@ -1174,9 +1181,10 @@ def _remove_net_transport(uvel, vvel, area, weight=1.0):
     `weight` (params["zero_net_transport"], 1 = on, 0 = off) is applied as a
     multiplier rather than a Python if/else so it can live in `params`
     alongside traced values without breaking `jax.jit`."""
-    total_area = jnp.sum(area)
-    u_mean = jnp.sum(area * uvel) / total_area
-    v_mean = jnp.sum(area * vvel) / total_area
+    A_layer = layer_mean_area(area)
+    total_area = jnp.sum(A_layer)
+    u_mean = jnp.sum(A_layer * uvel) / total_area
+    v_mean = jnp.sum(A_layer * vvel) / total_area
     return uvel - weight * u_mean, vvel - weight * v_mean
 
 
@@ -1346,8 +1354,8 @@ def mixing_step(u, depth, area, volume, dx, dt, Uw, ice, g=9.81, Cd=0.0013, W_st
 
         MLD = depth[zb] + dx / 2
         dD = d_rho[zb]
-        Zg_num = jnp.sum(jnp.where(mask_le_zb, area * depth * rho * dx, 0.0))
-        Zg_den = jnp.sum(jnp.where(mask_le_zb, area * rho * dx, 0.0))
+        Zg_num = jnp.sum(jnp.where(mask_le_zb, volume * depth * rho, 0.0))
+        Zg_den = jnp.sum(jnp.where(mask_le_zb, volume * rho, 0.0))
         # Fix B2 (2026-10-29): the reference rounds Zg up to whole cm
         # (ceil(Zg*100)/100) -- a step function in the state with zero
         # derivative that shifts POE by up to ~2 %; removed.
@@ -1537,7 +1545,8 @@ def temperature_step(state, forcing, geometry, params):
     `params`   = dict of physical constants (see `default_params()`)
     `forcing`  = dict of scalars for this step (Tair, CC, ea, Jsw, Jlw, Uw, Pa, RH, PP)
     """
-    area, depth, volume = geometry["area"], geometry["depth"], geometry["volume"]
+    # interface areas (nx+1): fluxes, surface area, lakebed contact areas
+    area, depth, volume = geometry["area_face"], geometry["depth"], geometry["volume"]
     dx, dt = geometry["dx"], geometry["dt"]
     # params["wind_factor"] scales the wind speed used everywhere in this
     # step -- see default_params()'s note on why it's applied here rather
@@ -1704,8 +1713,7 @@ def oxygen_boundary_step(u, o2, area, volume, dt, altitude, ice, Pa, Tair, Uw, t
     u_k = u + 273.15
     d_sod = 10 ** (-4.410 + 773.8 / u_k - (506.4 / u_k) ** 2) / 10000
 
-    A_sed_interior = jnp.maximum(area[:-1] - area[1:], 0.0)
-    A_sed = jnp.concatenate([A_sed_interior, area[-1:]])
+    A_sed = sediment_contact_area(area)
     sed_oxygen_loss = A_sed * f_sod
 
     C_o2 = o2 / volume
@@ -1777,7 +1785,8 @@ def settle_concentration(C, kz, U, dx, dt):
     return C_new, g
 
 
-def poc_settling_step(pocr, pocl, kz, settling_rate_refractory, settling_rate_labile, dx, dt, volume):
+def poc_settling_step(pocr, pocl, kz, settling_rate_refractory, settling_rate_labile, dx, dt, volume,
+                      area_face=None):
     """Settle the two POC pools (layer masses [g] in, layer masses out).
 
     Solved on concentrations (mass / volume), as MyLake does. Because the
@@ -1794,12 +1803,34 @@ def poc_settling_step(pocr, pocl, kz, settling_rate_refractory, settling_rate_la
     and sum(dep) equals the water-column POC lost in this step exactly.
     (With an upward net flux g < 0 a side term is negative, i.e. the
     concentration form creates mass there -- inherited from MyLake's
-    unweighted diffusion; small, reported as is.)"""
-    V_out = jnp.concatenate([volume[:-1] - volume[1:], volume[-1:]])
+    unweighted diffusion; small, reported as is.)
+
+    With `area_face` (nx+1 interface areas; volume = trapezoid volume of
+    them, see `hypsography_layers`) the side deposition at the interface
+    below cell i, (V[i] - V[i+1]) g[i] = dx/2 (s[i] + s[i+1]) g[i] with
+    s[i] = A_{i-1/2} - A_{i+1/2} the side area of layer i, is booked half
+    on each of the two side areas: dx/2 s[i] g[i] in layer i and
+    dx/2 s[i+1] g[i] in layer i+1. Every layer then receives deposition in
+    proportion to the lakebed area it touches (`sediment_contact_area`), and
+    none where it touches no lakebed; the total is unchanged (2026-12-16,
+    CLAUDE.md finding 37)."""
+    if area_face is None:
+        def book(g):
+            return jnp.concatenate([volume[:-1] - volume[1:], volume[-1:]]) * g
+    else:
+        side = area_face[:-1] - area_face[1:]                       # s[i], nx values
+        half = 0.5 * dx
+
+        def book(g):
+            gi = g[:-1]                                              # interface fluxes
+            upper = jnp.concatenate([half * side[:-1] * gi, jnp.zeros(1)])
+            lower = jnp.concatenate([jnp.zeros(1), half * side[1:] * gi])
+            bed = jnp.zeros_like(g).at[-1].set(volume[-1] * g[-1])
+            return upper + lower + bed
 
     def one(P, U):
         C_new, g = settle_concentration(P / volume, kz, U, dx, dt)
-        return C_new * volume, V_out * g
+        return C_new * volume, book(g)
 
     pocr_new, dep_r = one(pocr, settling_rate_refractory)
     pocl_new, dep_l = one(pocl, settling_rate_labile)
@@ -2020,11 +2051,15 @@ _SEDC_O2_CAP = 0.9   # at most this fraction of a layer's O2 is consumed by the 
 
 
 def sediment_contact_area(area):
-    """Lakebed area [m2] within each layer: the sloping side between its own
-    and the next layer's area, plus the flat bottom under the deepest layer
-    (same geometry as sediment_area_per_volume and the POC deposition)."""
-    sides = jnp.maximum(area[:-1] - area[1:], 0.0)
-    return jnp.concatenate([sides, area[-1:]])
+    """Lakebed area [m2] within each layer from the nx+1 interface areas
+    (geometry["area_face"]): the sloping side A_{i-1/2} - A_{i+1/2}, and for
+    the deepest layer its whole top interface area (side plus the flat
+    bottom A at the deepest interface). The areas sum to the surface area
+    A_{1/2}: every square metre of lakebed belongs to exactly one layer
+    (2026-12-16, CLAUDE.md finding 37; was computed from layer-centre areas
+    with an artificial bottom area)."""
+    sides = jnp.maximum(area[:-2] - area[1:-1], 0.0)
+    return jnp.concatenate([sides, area[-2:-1]])
 
 
 def sediment_carbon_step(sedc, dep, o2, u, volume, area, dt, k_sedc, k_burial, theta_sod, k_half):
@@ -2085,7 +2120,8 @@ def full_step(state, forcing, geometry, params):
     `full_step_mcl()`. Physics changes must be applied to both functions
     (tests/test_full_step_mcl.py checks that they stay identical when the
     MCL hook returns kz_process unchanged)."""
-    area, depth, volume = geometry["area"], geometry["depth"], geometry["volume"]
+    # interface areas (nx+1): fluxes, surface area, lakebed contact areas
+    area, depth, volume = geometry["area_face"], geometry["depth"], geometry["volume"]
     dx, dt = geometry["dx"], geometry["dt"]
     docr, docl, pocr, pocl, o2 = state.docr, state.docl, state.pocr, state.pocl, state.o2
     # params["wind_factor"] scales the wind speed used everywhere in this
@@ -2177,6 +2213,7 @@ def full_step(state, forcing, geometry, params):
     # 9. POC settling
     pocr, pocl, dep_pocr, dep_pocl = poc_settling_step(
         pocr, pocl, kz, params["settling_rate_refractory"], params["settling_rate_labile"], dx, dt, volume,
+        area_face=area,
     )
 
     # 10. convection: density instabilities are removed by volume-weighted
@@ -2335,7 +2372,8 @@ def full_step_mcl(state, forcing, geometry, params, kz_override=None, mix_overri
     the values are passed to `mixing_step` (entrainment efficiency and energy
     loss during deepening; see its docstring). With `mix_override=None` the
     wind mixing is identical to `full_step()`."""
-    area, depth, volume = geometry["area"], geometry["depth"], geometry["volume"]
+    # interface areas (nx+1): fluxes, surface area, lakebed contact areas
+    area, depth, volume = geometry["area_face"], geometry["depth"], geometry["volume"]
     dx, dt = geometry["dx"], geometry["dt"]
     docr, docl, pocr, pocl, o2 = state.docr, state.docl, state.pocr, state.pocl, state.o2
     # params["wind_factor"] scales the wind speed used everywhere in this
@@ -2436,6 +2474,7 @@ def full_step_mcl(state, forcing, geometry, params, kz_override=None, mix_overri
     # 9. POC settling
     pocr, pocl, dep_pocr, dep_pocl = poc_settling_step(
         pocr, pocl, kz, params["settling_rate_refractory"], params["settling_rate_labile"], dx, dt, volume,
+        area_face=area,
     )
 
     # 10. convection: density instabilities are removed by volume-weighted
@@ -2549,11 +2588,56 @@ def full_step_mcl(state, forcing, geometry, params, kz_override=None, mix_overri
     return new_state, diagnostics
 
 
+def hypsography_layers(hypsofile, dx, nx, outflow_depth=None):
+    """Layer geometry for the JAX model from a hypsographic curve (columns
+    Depth_meter, Area_meterSquared), replacing the numpy reference's
+    `get_hypsography` (kept unchanged for run_M3.py):
+
+      area_face [nx+1]  areas at the layer interfaces z = 0, dx, ..., nx*dx,
+                        linearly interpolated (no artificial bottom value)
+      volume    [nx]    V_i = (A_{i-1/2} + A_{i+1/2}) dx / 2 (trapezoid)
+      area      [nx]    layer mean area V_i / dx
+      depth     [nx]    layer centres (i + 1/2) dx
+      hypso_weight      outflow weights by volume (layers down to
+                        outflow_depth + 0.25 m), as in get_hypsography
+
+    Returns (area, depth, volume, hypso_weight, area_face). Raises if the
+    grid reaches below the deepest hypsography point. (2026-12-16, CLAUDE.md
+    finding 37: get_hypsography used V_i = A_top dx, layer-centre areas for
+    the fluxes and replaced the deepest interface area by A[-2] - 1.)"""
+    import numpy as _np
+    import pandas as _pd
+    hyps = _pd.read_csv(hypsofile)
+    zh = hyps.Depth_meter.values.astype(float)
+    Ah = hyps.Area_meterSquared.values.astype(float)
+    z_face = _np.arange(nx + 1) * dx
+    if z_face[-1] > zh.max() + 1e-9:
+        raise ValueError(f"grid depth nx*dx = {z_face[-1]} m is below the deepest hypsography point "
+                         f"({zh.max()} m) in {hypsofile}")
+    area_face = _np.interp(z_face, zh, Ah)
+    volume = 0.5 * (area_face[:-1] + area_face[1:]) * dx
+    area = volume / dx
+    depth = 0.5 * (z_face[:-1] + z_face[1:])
+    if outflow_depth is not None:
+        mask = depth <= (outflow_depth + 0.25)
+        hypso_weight = _np.where(mask, volume, 0.0) / _np.sum(volume[mask])
+    else:
+        hypso_weight = volume / _np.sum(volume)
+    return area, depth, volume, hypso_weight, area_face
+
+
 def default_geometry_wq(area, depth, volume, dx, dt, latitude, altitude, hypso_weight, mean_depth,
-                         hydro_res_time_hr):
+                         hydro_res_time_hr, area_face=None):
     """Build the `geometry` dict `full_step` expects: the Phase-1 fields
     plus the WQ-only static arrays (all time-invariant, so computed once
-    here rather than every scan step)."""
+    here rather than every scan step). `area_face` (nx+1 interface areas,
+    from `hypsography_layers`) is required, and `volume` must be the
+    trapezoid layer volume built from it."""
+    if area_face is None:
+        raise ValueError("default_geometry_wq needs area_face (use hypsography_layers)")
+    area_face = jnp.asarray(area_face)
+    if not jnp.allclose(jnp.asarray(volume), 0.5 * (area_face[:-1] + area_face[1:]) * dx, rtol=1e-12):
+        raise ValueError("volume is not the trapezoid volume of area_face (use hypsography_layers)")
     depth = jnp.asarray(depth)
     volume = jnp.asarray(volume)
     depth_mask = depth < mean_depth
@@ -2561,7 +2645,8 @@ def default_geometry_wq(area, depth, volume, dx, dt, latitude, altitude, hypso_w
     volume_out = total_outflow * jnp.asarray(hypso_weight)
     outflow_frac = volume_out / volume
     return dict(
-        area=jnp.asarray(area), depth=depth, volume=volume, dx=dx, dt=dt, latitude=latitude,
+        area=jnp.asarray(area), area_face=area_face, depth=depth, volume=volume, dx=dx, dt=dt,
+        latitude=latitude,
         altitude=altitude, hypso_weight=jnp.asarray(hypso_weight), depth_mask=depth_mask,
         outflow_frac=outflow_frac,
     )

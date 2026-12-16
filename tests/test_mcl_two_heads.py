@@ -92,7 +92,7 @@ def test_energy_link():
     for eta, ke0, diss in ((0.5, 50.0, 0.0), (0.8, 5.0, 2.0), (0.3, 1e3, 0.0), (1.0, 50.0, 0.0)):
         md = dict(KE0=jnp.asarray(ke0), ke_scale=jnp.asarray(eta), KE_diss=jnp.asarray(diss))
         _, aux = R.correction_terms(big_add, s0["kz"], dens, False, f0, S["geom"], S["params"], cfg, True, md)
-        link = cfg["gamma"] * (ke0 * max(1 / eta - 1, 0) + diss) / (S["geom"]["dt"] * float(S["geom"]["area"][0]))
+        link = cfg["gamma"] * (ke0 * max(1 / eta - 1, 0) + diss) / (S["geom"]["dt"] * float(S["geom"]["area_face"][0]))
         assert float(aux["P_add"]) <= min(link, float(aux["P_wind"]) * cfg["f_max"]) * (1 + 1e-9) + 1e-30
     # with eta < 1 the additive mixing is allowed again
     both = dict(big_add); both["tke"] = z["tke"].at[0].set(-3.0)

@@ -62,6 +62,7 @@ from processBased_lakeModel_functions import (
     get_ice_and_snow, get_num_data_columns,
 )
 from jax_lakeModel_functions import (
+    hypsography_layers,
     make_initial_state, make_initial_state_full, temperature_step, full_step,
     default_params, default_geometry_wq,
 )
@@ -207,7 +208,7 @@ def main():
     dt = float(run_config["dt"])
     dx = float(run_config["dx"])
 
-    area, depth, volume, hypso_weight = get_hypsography(
+    area, depth, volume, hypso_weight, area_face = hypsography_layers(
         hypsofile=run_config["hypso_ini_file"], dx=dx, nx=nx, outflow_depth=float(lake_config["outflow_depth"])
     )
 
@@ -299,10 +300,10 @@ def main():
 
     forcing = add_wq_forcing_series(forcing, tp_boundary, carbon_data, step_times)
 
-    mean_depth = float(np.sum(volume) / np.max(area))
+    mean_depth = float(np.sum(volume) / area_face[0])
     hydro_res_time_hr = float(model_params["hydro_res_time"]) * 8760
     geometry = default_geometry_wq(
-        area=area, depth=depth, volume=volume, dx=dx, dt=dt, latitude=float(lake_config["Latitude"]),
+        area=area, area_face=area_face, depth=depth, volume=volume, dx=dx, dt=dt, latitude=float(lake_config["Latitude"]),
         altitude=float(lake_config["Elevation"]), hypso_weight=hypso_weight, mean_depth=mean_depth,
         hydro_res_time_hr=hydro_res_time_hr,
     )

@@ -202,16 +202,17 @@ def main():
                     help="multiplier peak of the arable spring TP pulse (0 = no pulse)")
     args = ap.parse_args()
 
-    from processBased_lakeModel_functions import get_hypsography, get_lake_config, get_run_config
+    from processBased_lakeModel_functions import get_lake_config, get_run_config
+    from jax_lakeModel_functions import hypsography_layers
 
     lake_dir = os.path.abspath(args.lake_dir)
     rc = get_run_config(os.path.join(lake_dir, "run_config.csv"), 1)
     lc = get_lake_config(os.path.join(lake_dir, "lake_config.csv"), 1)
     cwd = os.getcwd(); os.chdir(lake_dir)
-    area, depth, volume, _ = get_hypsography(hypsofile=rc["hypso_ini_file"], dx=float(rc["dx"]),
+    area, depth, volume, _, area_face = hypsography_layers(hypsofile=rc["hypso_ini_file"], dx=float(rc["dx"]),
                                             nx=int(rc["nx"]), outflow_depth=float(lc["outflow_depth"]))
     os.chdir(cwd)
-    lake_volume = float(np.sum(volume)); lake_area = float(np.max(area))
+    lake_volume = float(np.sum(volume)); lake_area = float(area_face[0])
 
     met = pd.read_csv(os.path.join(lake_dir, rc["meteo_ini_file"]),
                       usecols=["datetime", "Precipitation_millimeterPerDay", "Air_Temperature_celsius"])

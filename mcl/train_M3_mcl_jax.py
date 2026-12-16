@@ -181,6 +181,7 @@ from processBased_lakeModel_functions import (
     get_ice_and_snow,
 )
 from jax_lakeModel_functions import (
+    hypsography_layers,
     default_params, default_geometry_wq, make_initial_state_full, full_step, full_step_mcl, calc_dens,
 )
 from run_M3_jax import build_forcing_series, add_wq_forcing_series
@@ -698,7 +699,7 @@ def simulate_hybrid(nn_params, phys_params, geometry, forcing, ice_state, init_s
     depth = geometry["depth"]
     depth_powers = (build_depth_basis(depth, depth_basis_degree)
                     if target == "kz" and depth_coord == "absolute" else None)
-    area, volume, dx = geometry["area"], geometry["volume"], geometry["dx"]
+    area, volume, dx = geometry["area_face"], geometry["volume"], geometry["dx"]
     q0 = jnp.asarray(0.0, dtype=jnp.float64)  # previous step's net surface heat flux (B0 feature)
 
     # `--target ri` only: e-folding decay per step for the alpha/n EMA (see
@@ -1120,7 +1121,7 @@ def main():
     # lake_config.csv no longer has a WindSpeed multiplier.
     windfactor = 1.0  # meteo wind used unscaled by provide_meteorology()
     nx = int(run_config["nx"]); dt = float(run_config["dt"]); dx = float(run_config["dx"])
-    area, depth, volume, hypso_weight = get_hypsography(
+    area, depth, volume, hypso_weight, area_face = hypsography_layers(
         hypsofile=run_config["hypso_ini_file"], dx=dx, nx=nx, outflow_depth=float(lake_config["outflow_depth"]),
     )
 
@@ -1144,10 +1145,10 @@ def main():
     forcing = build_forcing_series(meteo_all, step_times)
     forcing = add_wq_forcing_series(forcing, tp_boundary, carbon_data, step_times)
 
-    mean_depth = float(np.sum(volume) / np.max(area))
+    mean_depth = float(np.sum(volume) / area_face[0])
     hydro_res_time_hr = float(model_params["hydro_res_time"]) * 8760
     geometry = default_geometry_wq(
-        area=area, depth=depth, volume=volume, dx=dx, dt=dt, latitude=float(lake_config["Latitude"]),
+        area=area, area_face=area_face, depth=depth, volume=volume, dx=dx, dt=dt, latitude=float(lake_config["Latitude"]),
         altitude=float(lake_config["Elevation"]), hypso_weight=hypso_weight, mean_depth=mean_depth,
         hydro_res_time_hr=hydro_res_time_hr,
     )

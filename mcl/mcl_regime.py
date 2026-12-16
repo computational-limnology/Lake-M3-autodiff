@@ -146,7 +146,7 @@ def lake_number(dens, depth, area, volume, pw24, Cd):
 
 def raw_features(doy, dens, ice, forcing, geom, params, u_before=None, u_after=None):
     """Unnormalised feature values (dict)."""
-    depth, area, volume = geom["depth"], geom["area"], geom["volume"]
+    depth, area, volume = geom["depth"], geom["area_face"], geom["volume"]
     ang = 2.0 * jnp.pi * doy / 365.25
     out = dict(const=jnp.asarray(1.0), sin_doy=jnp.sin(ang), cos_doy=jnp.cos(ang),
                schmidt=jnp.log10(schmidt_stability(dens, depth, area, volume) + 1.0),
@@ -251,7 +251,7 @@ def correction_terms(coef, kz_process, dens, ice, forcing, geom, params, cfg, ad
         K_add = cfg["k_ref"] * (w[jnp.array(ADD_BANDS[mode])].T @ a)
         n2, _ = n2_profile(dens, depth)
         n2c = jnp.concatenate([n2, n2[-1:]])
-        P_add = RHO_0 * jnp.sum(K_add * n2c * geom["volume"]) / geom["area"][0]
+        P_add = RHO_0 * jnp.sum(K_add * n2c * geom["volume"]) / geom["area_face"][0]
         U = forcing["Uw"] * params["wind_factor"]
         P_wind = forcing["Pw24"] if "Pw24" in forcing else RHO_AIR * params["Cd"] * U ** 3
         P_cap = cfg["f_max"] * jnp.where(ice, 0.0, 1.0) * P_wind

@@ -74,7 +74,8 @@ from processBased_lakeModel_functions import (  # noqa: E402
     get_hypsography, provide_meteorology, initial_profile, wq_initial_profile, provide_phosphorus,
     provide_carbon, get_lake_config, get_model_params, get_run_config, get_ice_and_snow,
 )
-from jax_lakeModel_functions import (  # noqa: E402
+from jax_lakeModel_functions import (
+    hypsography_layers,  # noqa: E402
     make_initial_state_full, full_step, default_params, default_geometry_wq, LakeState,
 )
 from run_M3_jax import build_forcing_series, add_wq_forcing_series  # noqa: E402
@@ -97,7 +98,7 @@ def build_setup(lake_dir, record_end=None, temp_obs="profiles", load_obs=True, o
         lc = get_lake_config("./lake_config.csv", 1); mp = get_model_params("./model_params.csv", 1)
         rc = get_run_config("./run_config.csv", 1); ias = get_ice_and_snow("./ice_and_snow.csv", 1)
         nx = int(rc["nx"]); dt = float(rc["dt"]); dx = float(rc["dx"])
-        area, depth, volume, hw = get_hypsography(hypsofile=rc["hypso_ini_file"], dx=dx, nx=nx,
+        area, depth, volume, hw, area_face = hypsography_layers(hypsofile=rc["hypso_ini_file"], dx=dx, nx=nx,
                                                   outflow_depth=float(lc["outflow_depth"]))
         start = pd.Timestamp(rc["start_time"])
         end = pd.Timestamp(record_end) if record_end else pd.Timestamp(rc["end_time"])
@@ -110,9 +111,9 @@ def build_setup(lake_dir, record_end=None, temp_obs="profiles", load_obs=True, o
         tp = provide_phosphorus(tpfile=rc["tp_ini_file"], startingDate=start, startTime=1)
         cd = provide_carbon(ocloadfile=rc["oc_load_file"], startingDate=start, startTime=1).dropna(subset=["oc"])
         forcing = add_wq_forcing_series(build_forcing_series(met, step_times), tp, cd, step_times)
-        geom = default_geometry_wq(area=area, depth=depth, volume=volume, dx=dx, dt=dt,
+        geom = default_geometry_wq(area=area, area_face=area_face, depth=depth, volume=volume, dx=dx, dt=dt,
                                    latitude=float(lc["Latitude"]), altitude=float(lc["Elevation"]),
-                                   hypso_weight=hw, mean_depth=float(np.sum(volume) / np.max(area)),
+                                   hypso_weight=hw, mean_depth=float(np.sum(volume) / area_face[0]),
                                    hydro_res_time_hr=float(mp["hydro_res_time"]) * 8760)
         params = default_params(mp, ias, diffusion_method=str(rc.get("diffusion_method", "hendersonSellers")),
                                 sbl_from_mld=float(rc.get("sbl_from_mld", 1)))
@@ -224,7 +225,7 @@ def reference_states(setup, theta=None, cache=None, days_per_call=365):
     (day 0 = initial state). Run in yearly jitted pieces so memory stays small.
     If `cache` (path .npz) is given and holds states for the same theta and
     record length, they are loaded instead."""
-    key = _theta_key(theta, setup["n_steps"])
+    key = _theta_key(theta, setup["n_steps"]) + "|" + _model_fingerprint(setup)
     if cache and os.path.exists(cache):
         with np.load(cache) as d:
             # a cache written before a state variable was added (e.g. sedc) is recomputed
@@ -259,6 +260,25 @@ def reference_states(setup, theta=None, cache=None, days_per_call=365):
     if cache:
         np.savez(cache, _key=np.array(key), **states)
     return states
+
+
+def _model_fingerprint(setup):
+    """Short hash of the geometry and the base parameters, so a states cache
+    written with another geometry (e.g. before the 2026-12-16 interface-area
+    change) or other model_params is recomputed instead of reused."""
+    import hashlib
+    h = hashlib.sha1()
+    g = setup["geom"]
+    for k in ("volume", "area_face"):
+        if k in g:
+            h.update(np.asarray(g[k], dtype=float).tobytes())
+    for k in sorted(setup["params"]):
+        v = setup["params"][k]
+        try:
+            h.update(f"{k}={float(v):.12g};".encode())
+        except (TypeError, ValueError):
+            h.update(f"{k}={v};".encode())
+    return h.hexdigest()[:12]
 
 
 def _theta_key(theta, n_steps):

@@ -82,7 +82,7 @@ from processBased_lakeModel_functions import (  # noqa: E402
     get_hypsography, provide_meteorology, initial_profile, wq_initial_profile,
     provide_phosphorus, provide_carbon, get_lake_config, get_model_params, get_run_config, get_ice_and_snow,
 )
-from jax_lakeModel_functions import make_initial_state_full, full_step, default_params, default_geometry_wq  # noqa: E402
+from jax_lakeModel_functions import hypsography_layers, make_initial_state_full, full_step, default_params, default_geometry_wq  # noqa: E402
 from run_M3_jax import build_forcing_series, add_wq_forcing_series  # noqa: E402
 
 
@@ -96,7 +96,7 @@ def setup(lake_dir, start, end):
         rc = get_run_config("./run_config.csv", 1)
         ias = get_ice_and_snow("./ice_and_snow.csv", 1)
         nx = int(rc["nx"]); dt = float(rc["dt"]); dx = float(rc["dx"])
-        area, depth, volume, hw = get_hypsography(hypsofile=rc["hypso_ini_file"], dx=dx, nx=nx,
+        area, depth, volume, hw, area_face = hypsography_layers(hypsofile=rc["hypso_ini_file"], dx=dx, nx=nx,
                                                   outflow_depth=float(lc["outflow_depth"]))
         n_steps = int((end - start) / pd.Timedelta(seconds=dt)) + 1
         st = np.arange(1, (n_steps + 1) * dt, dt)[:n_steps]
@@ -105,9 +105,9 @@ def setup(lake_dir, start, end):
         u_ini = initial_profile(initfile=rc["u_ini_file"], nx=nx, dx=dx, depth=depth, startDate=start)
         wq = wq_initial_profile(initfile=rc["wq_ini_file"], nx=nx, dx=dx, depth=depth, volume=volume, startDate=start)
         forcing_met = build_forcing_series(met, st)
-        geom = default_geometry_wq(area=area, depth=depth, volume=volume, dx=dx, dt=dt,
+        geom = default_geometry_wq(area=area, area_face=area_face, depth=depth, volume=volume, dx=dx, dt=dt,
                                    latitude=float(lc["Latitude"]), altitude=float(lc["Elevation"]),
-                                   hypso_weight=hw, mean_depth=float(np.sum(volume) / np.max(area)),
+                                   hypso_weight=hw, mean_depth=float(np.sum(volume) / area_face[0]),
                                    hydro_res_time_hr=float(mp["hydro_res_time"]) * 8760)
         params = default_params(mp, ias, diffusion_method=str(rc.get("diffusion_method", "hendersonSellers")),
                                 sbl_from_mld=float(rc.get("sbl_from_mld", 1)))
